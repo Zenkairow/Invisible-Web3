@@ -70,15 +70,11 @@ export default function HomePage() {
 
   // Withdraw state
   const [wdAmountUsdc, setWdAmountUsdc] = useState("25");
-  const [wdVpa, setWdVpa] = useState(user?.upiVpa || "aarav.sharma@okicici");
+  const [wdVpaOverride, setWdVpaOverride] = useState<string | null>(null);
+  const wdVpa = wdVpaOverride ?? user?.upiVpa ?? "aarav.sharma@okicici";
   const [wdChaos, setWdChaos] = useState("NORMAL");
 
   const [busy, setBusy] = useState(false);
-
-  // Keep withdraw VPA synced when persona switches
-  useEffect(() => {
-    if (user?.upiVpa) setWdVpa(user.upiVpa);
-  }, [user?.upiVpa]);
 
   // Live 10:00 -> 00:00 FX quote countdown timer inside UPI QR modal
   useEffect(() => {
@@ -280,7 +276,10 @@ export default function HomePage() {
               Send
             </button>
             <button
-              onClick={() => setModal("withdraw")}
+              onClick={() => {
+                setWdVpaOverride(null);
+                setModal("withdraw");
+              }}
               className="inline-flex items-center gap-2 rounded-xl border border-line bg-elevated px-4 py-2.5 text-sm font-medium hover:border-accent/50 transition"
             >
               <ArrowUpRight className="h-4 w-4" />
@@ -668,7 +667,7 @@ export default function HomePage() {
                   <input
                     required
                     value={wdVpa}
-                    onChange={(e) => setWdVpa(e.target.value)}
+                    onChange={(e) => setWdVpaOverride(e.target.value)}
                     className="w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm font-mono focus:border-accent focus:outline-none"
                     placeholder="name@okicici"
                   />

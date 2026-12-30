@@ -93,7 +93,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    refreshOverview();
+    const t = setTimeout(() => {
+      void refreshOverview();
+    }, 0);
+    return () => clearTimeout(t);
   }, [refreshOverview]);
 
   // Single unified SSE stream (zero polling!)

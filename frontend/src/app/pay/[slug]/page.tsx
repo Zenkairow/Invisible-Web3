@@ -68,7 +68,9 @@ export default function PublicInvoicePayPage() {
     let closed = false;
     let es: EventSource | null = null;
 
-    load();
+    const initTimer = setTimeout(() => {
+      void load();
+    }, 0);
 
     const connectSse = () => {
       if (closed) return;
@@ -111,6 +113,7 @@ export default function PublicInvoicePayPage() {
 
     return () => {
       closed = true;
+      clearTimeout(initTimer);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (es) es.close();
     };

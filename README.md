@@ -6,8 +6,9 @@
 [![Solidity](https://img.shields.io/badge/Solidity-0.8.24%20(Cancun)-363636?style=flat-square&logo=solidity)](smart-contracts/)
 [![ERC-4337](https://img.shields.io/badge/ERC--4337-EntryPoint%20v0.7-10B981?style=flat-square)](smart-contracts/contracts/aa/)
 [![PostgreSQL](https://img.shields.io/badge/Ledger-PostgreSQL%20Double--Entry-336791?style=flat-square&logo=postgresql)](backend/prisma/schema.prisma)
-[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2015.5.31-000000?style=flat-square&logo=next.js)](frontend/)
-[![Tests](https://img.shields.io/badge/Tests-32%20Hardhat%20%7C%2065%20Vitest-10B981?style=flat-square)](.github/workflows/ci.yml)
+[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2016.5.3-000000?style=flat-square&logo=next.js)](frontend/)
+[![Tests](https://img.shields.io/badge/Tests-32%20Hardhat%20%7C%2069%20Vitest-10B981?style=flat-square)](.github/workflows/ci.yml)
+[![Security](https://img.shields.io/badge/Prod%20Audit-0%20High%2FCrit-10B981?style=flat-square)](docs/technical_dossier.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 ---
@@ -30,7 +31,7 @@ v1 proved that non-crypto users could transact on-chain without seed phrases or 
 
 ```mermaid
 flowchart LR
-    UI["Next.js 15 Fintech UI\n+ Live X-Ray Drawer"] --> API["Express + Zod v4 API\n(Idempotency · Auth · SSE)"]
+    UI["Next.js 16 (Turbopack) UI\n+ Live X-Ray Drawer"] --> API["Express + Zod v4 API\n(Idempotency · Auth · SSE)"]
     API --> DB[("PostgreSQL 16\nDouble-Entry Ledger\n+ Outbox Queue")]
     PSP["Sandbox PSP Simulator\n(or RazorpayX)"] -- "HMAC-SHA256 Webhooks" --> API
     W["Async Outbox Worker\n(SKIP LOCKED · Sagas)"] --> DB
@@ -45,9 +46,9 @@ flowchart LR
 ## Monorepo Layout
 
 ```
-├── smart-contracts/   # Solidity 0.8.24, OpenZeppelin v5, ERC-4337 v0.7, 32 Hardhat tests, preflight, ABI export & Sepolia scripts
-├── backend/           # Express + Zod v4 API, Prisma/Postgres ledger, FxPriceService, CSV exports, ChainEventIndexer, 65 Vitest tests
-├── frontend/          # Next.js 15.5.31 App Router fintech UI + /profile + CSV exports + X-Ray drawer + EIP-1193 checkout
+├── smart-contracts/   # Solidity 0.8.24, OZ v5, ERC-4337 v0.7, 32 Hardhat tests, preflight, smoke, gas & ABI export
+├── backend/           # Express + Zod v4 API, HealthService, FxPriceService, CSV exports, ChainEventIndexer, 69 Vitest tests
+├── frontend/          # Next.js 16.5.3 (Turbopack) + ESLint 9 flat config + /profile + /ops readiness & CSV + X-Ray drawer
 ├── docs/              # Technical dossier, chronological project log & roadmap
 ├── docker-compose.yml # Local PostgreSQL 16 + optional full-stack containers
 └── .github/workflows/ # CI (Hardhat + Vitest + Next.js strict build + secret-leak guard)
@@ -73,6 +74,8 @@ npx hardhat test        # 32/32 passing (core + adversarial + transferFrom cap)
 npx tsc --noEmit        # 0 errors across contracts/scripts/test/typechain-types
 npm run export:abis     # writes public ABIs to backend & frontend
 npm run preflight:sepolia # checks RPC, non-Hardhat key, balance & checksums
+npm run smoke:sepolia     # post-deploy live bytecode, role & ERC-5192 verifier
+npm run measure:gas       # prints local Hardhat gas benchmark table
 ```
 
 ### 3. Backend (API + Embedded Settlement Worker)
@@ -83,7 +86,8 @@ cp .env.example .env
 npm install
 npx prisma db push
 npm run db:seed
-npm test                # 65/65 passing across 7 suites (vitest 5, offline harness)
+npm run gen:env           # prints 4 fresh 32-byte random secrets to stdout only
+npm test                # 69/69 passing across 8 suites (vitest 5, offline harness)
 npm run preflight       # validates env, banned keys, DB & Sepolia RPC
 npm run dev
 ```
@@ -99,24 +103,43 @@ Open `http://localhost:3000` and click **Try Instant Founder Demo** — zero sig
 
 ---
 
-## Deploying to Cloud (Vercel + Railway + Sepolia)
+## Measured Contract Gas Usage (Hardhat Cancun, solc `0.8.24`, `viaIR`)
 
-1. **Generate fresh non-Hardhat Sepolia keys:**
+| Operation | Gas Used | Notes |
+| --- | ---: | --- |
+| `InvisibleAccountFactory.createAccount` | 188,173 | ERC1967Proxy CREATE2 deploy |
+| `SettlementVault.dispenseDeposit` | 135,995 | 200 USDC net + 1 USDC fee |
+| `EntryPoint.handleOps (sponsored ERC-20)` | 237,609 | tx receipt (`actualGasUsed=275,329`) |
+| `SettlementVault.receiveWithdrawal` | 89,538 | 40 USDC pull + intake record |
+| `SettlementVault.refundWithdrawal` | 73,963 | 40 USDC compensating refund |
+| `InvoiceEscrow.fundInvoiceFromVault` | 250,389 | vault quota + approve + escrow create |
+| `InvoiceEscrow.releaseInvoice` | 114,270 | auto-release post-deadline |
+| `InvoiceEscrow.claim` | 46,354 | pull-payment payout (990 USDC) |
+| `CredentialRegistry.mintWithPermit` | 184,003 | ERC-5192 soulbound + EIP-712 |
+
+---
+
+## 3-Step Cloud Launch Checklist (Sepolia + Railway + Vercel)
+
+1. **Generate fresh production secrets (`backend/`):**
    ```bash
-   cd smart-contracts
-   npx hardhat run scripts/generate-keys.ts
+   cd backend
+   npm run gen:env
    ```
-2. **Deploy, export ABIs & verify v2 contracts on Ethereum Sepolia:**
-   Configure `smart-contracts/.env` (with `DEPLOYER_PRIVATE_KEY`, role addresses, `SEPOLIA_RPC_URL`, `ETHERSCAN_API_KEY`) and run:
+   Copy the 4 random 32-byte hex values (`JWT_ACCESS_SECRET`, `OTP_PEPPER`, `SESSION_KEY_ENCRYPTION_KEY`, `WEBHOOK_HMAC_SECRET`) into Railway env (never commit `.env`).
+2. **Deploy, export ABIs, verify & smoke-test on Ethereum Sepolia (`smart-contracts/`):**
+   Configure `smart-contracts/.env` (with `DEPLOYER_PRIVATE_KEY` >= 0.1 SepoliaETH, optional role addresses, `SEPOLIA_RPC_URL`, `ETHERSCAN_API_KEY`) and run:
    ```bash
    npm run preflight:sepolia
-   npx hardhat run scripts/deploy-sepolia.ts --network sepolia
+   npm run deploy:sepolia
    npm run export:abis
    npm run verify:sepolia
+   npm run smoke:sepolia
    ```
    Deployment manifest writes to `smart-contracts/deployments/sepolia.json`, and `export:abis` syncs public ABIs + addresses to `backend/src/modules/aa/generated-abis.json` and `frontend/src/lib/contracts.json`.
-3. **Deploy Backend to Railway:** Point a Railway service at `backend/` (uses `backend/Dockerfile` + `backend/railway.toml`), attach Railway PostgreSQL, and paste env vars from `backend/.env.example` + deployed Sepolia addresses. For cross-origin Vercel ↔ Railway refresh cookies, keep `COOKIE_SAME_SITE=none` (production default, paired with `secure: true`) and configure `DEFAULT_INR_PER_ETH` (default `250000`) for live gas-to-INR conversion (`computeGasInrPaisa`).
-4. **Deploy Frontend to Vercel:** Point Vercel at `frontend/` and set `NEXT_PUBLIC_API_URL` to your Railway HTTPS origin.
+3. **Deploy Railway + Vercel:**
+   - **Railway (`backend/`):** Uses `backend/Dockerfile` + `backend/railway.toml`; attach PostgreSQL, paste env vars from `backend/.env.example` + deployed addresses (`COOKIE_SAME_SITE=none`, `DEFAULT_INR_PER_ETH=250000`), run `npm run preflight`, Prisma migrations, and `db:seed`. Verify `GET /readyz` returns HTTP `200`.
+   - **Vercel (`frontend/`):** Set `NEXT_PUBLIC_API_URL` to your Railway HTTPS origin.
 
 ---
 
@@ -127,7 +150,7 @@ Open `http://localhost:3000` and click **Try Instant Founder Demo** — zero sig
 3. Open **Invoices → Checkout** (`/pay/[slug]`) for the public Stripe-grade escrow checkout portal featuring live scoped SSE (`/api/public/invoices/:slug/events`), unauthenticated sandbox UPI simulation (`POST /api/public/invoices/:slug/simulate-pay`), and direct MetaMask / EIP-1193 Sepolia USDC funding (`POST /api/public/invoices/:slug/record-wallet-fund`), plus **Deliver / Dispute / Refund** escrow actions and printable receipts.
 4. Open **Withdraw** → select **Bank Payout Rejected → Auto-Refund Saga** → watch funds lock, fail cleanly, and **auto-refund** while `/ops` logs the event and **Proof of Solvency stays ≥ 100.00%**.
 5. Open **AI Agents** → run an allowed `$8` spend (succeeds gaslessly), then click **Test Over-Limit Attack ($50)** (blocked by session-key cap; `transfer`/`approve`/`transferFrom` all decoded on-chain).
-6. Open **Profile** (`/profile`) to manage `fullName` / saved payout `upiVpa` and inspect your counterfactual ERC-4337 smart account, or open **Ops** (`/ops`) to view `Live FX / Fallback FX` status and export formula-safe **Audit / Ledger CSV** reports (`GET /api/ops/export/audit.csv`, `/ledger.csv`).
+6. Open **Profile** (`/profile`) to manage `fullName` / saved payout `upiVpa` and inspect your counterfactual ERC-4337 smart account, or open **Ops** (`/ops`) for the **Launch Readiness Checklist** (`GET /api/ops/preflight`), **Run Solvency Check** (`POST /api/ops/reconcile`), `Live FX / Fallback FX` status, and formula-safe **Audit / Ledger CSV** exports.
 
 ---
 

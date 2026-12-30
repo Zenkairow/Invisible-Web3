@@ -9,6 +9,7 @@ import {
   ClipboardList,
   Download,
   RefreshCw,
+  Rocket,
   ShieldAlert,
   ShieldCheck,
   Webhook,
@@ -48,6 +49,11 @@ export default function OpsConsolePage() {
   const [resolutionText, setResolutionText] = useState("");
   const [busyResolve, setBusyResolve] = useState(false);
   const [downloadingCsv, setDownloadingCsv] = useState<"audit" | "ledger" | null>(null);
+  const [preflight, setPreflight] = useState<{
+    checks: Array<{ id: string; label: string; status: "pass" | "warn" | "fail"; detail: string }>;
+    readyForProd: boolean;
+  } | null>(null);
+  const [reconciling, setReconciling] = useState(false);
 
   const isOpsAdmin = user?.role === "OPS_ADMIN";
 
@@ -59,6 +65,44 @@ export default function OpsConsolePage() {
       toast.error(err.message);
     }
   }, []);
+
+  const loadPreflight = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        checks: Array<{
+          id: string;
+          label: string;
+          status: "pass" | "warn" | "fail";
+          detail: string;
+        }>;
+        readyForProd: boolean;
+      }>("/api/ops/preflight");
+      setPreflight(res);
+    } catch {
+      // non-fatal if read-only role or unavailable
+    }
+  }, []);
+
+  const runSolvencyCheck = async () => {
+    if (reconciling) return;
+    setReconciling(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; snapshot?: any; error?: string }>(
+        "/api/ops/reconcile",
+        { method: "POST" }
+      );
+      if (!res.ok) throw new Error(res.error || "Reconciliation failed");
+      const ratio = res.snapshot?.reserveRatioBps
+        ? (Number(res.snapshot.reserveRatioBps) / 100).toFixed(2)
+        : "—";
+      toast.success(`Solvency snapshot recorded — reserve ratio ${ratio}%`);
+      await Promise.all([load(), loadPreflight()]);
+    } catch (err: any) {
+      toast.error(err.message || "Could not run solvency reconciliation");
+    } finally {
+      setReconciling(false);
+    }
+  };
 
   const loadWebhooks = useCallback(async (statusFilter?: string) => {
     try {
@@ -72,13 +116,19 @@ export default function OpsConsolePage() {
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load, lastSseEvent?.ts]);
+    const t = setTimeout(() => {
+      void load();
+      void loadPreflight();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [load, loadPreflight, lastSseEvent?.ts]);
 
   useEffect(() => {
-    if (tab === "webhooks") {
-      loadWebhooks(webhookStatusFilter || undefined);
-    }
+    if (tab !== "webhooks") return;
+    const t = setTimeout(() => {
+      void loadWebhooks(webhookStatusFilter || undefined);
+    }, 0);
+    return () => clearTimeout(t);
   }, [tab, webhookStatusFilter, loadWebhooks, lastSseEvent?.ts]);
 
   const ratioPct = data?.solvency ? (data.solvency.reserveRatioBps / 100).toFixed(2) : "—";
@@ -190,6 +240,15 @@ export default function OpsConsolePage() {
               />
               {fxSource === "live" ? "Live FX" : "Fallback FX"}
             </span>
+            <button
+              type="button"
+              disabled={reconciling}
+              onClick={runSolvencyCheck}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[11px] font-semibold text-canvas hover:bg-accent-hover transition disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${reconciling ? "animate-spin" : ""}`} />
+              {reconciling ? "Reconciling…" : "Run Solvency Check"}
+            </button>
             <button
               type="button"
               disabled={downloadingCsv !== null}
@@ -343,6 +402,81 @@ export default function OpsConsolePage() {
                   })}
                 </span>
               </div>
+            </div>
+          )}
+        </section>
+
+        {/* Launch Readiness Checklist */}
+        <section className="rounded-2xl border border-line bg-surface p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Rocket className="h-4 w-4 text-accent shrink-0" />
+              <div>
+                <h2 className="text-sm font-semibold">Launch Readiness Checklist</h2>
+                <p className="text-[11px] text-muted">
+                  Live non-secret preflight diagnostics from <span className="font-mono">/api/ops/preflight</span>.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {preflight && (
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[10px] font-mono ${
+                    preflight.readyForProd
+                      ? "border-accent/35 bg-accent-dim text-accent"
+                      : "border-warn/35 bg-warn/10 text-warn"
+                  }`}
+                >
+                  {preflight.readyForProd ? "READY FOR PROD" : "ACTION NEEDED"}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={loadPreflight}
+                className="rounded-lg border border-line bg-elevated p-1.5 text-muted hover:text-ink hover:border-accent/40 transition"
+                title="Refresh preflight checklist"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {!preflight ? (
+            <div className="rounded-xl border border-dashed border-line bg-canvas/60 px-4 py-5 text-center text-xs text-muted">
+              Loading preflight checks…
+            </div>
+          ) : (
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {preflight.checks.map((chk) => (
+                <div
+                  key={chk.id}
+                  className={`rounded-xl border p-3 space-y-1 ${
+                    chk.status === "pass"
+                      ? "border-accent/25 bg-canvas/80"
+                      : chk.status === "warn"
+                      ? "border-warn/30 bg-warn/5"
+                      : "border-danger/35 bg-danger/5"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium truncate">{chk.label}</span>
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[9px] font-mono uppercase shrink-0 ${
+                        chk.status === "pass"
+                          ? "border-accent/30 bg-accent-dim text-accent"
+                          : chk.status === "warn"
+                          ? "border-warn/35 bg-warn/10 text-warn"
+                          : "border-danger/35 bg-danger/10 text-danger"
+                      }`}
+                    >
+                      {chk.status}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono text-muted leading-snug break-words">
+                    {chk.detail}
+                  </p>
+                </div>
+              ))}
             </div>
           )}
         </section>

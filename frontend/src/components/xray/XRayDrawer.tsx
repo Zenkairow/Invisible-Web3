@@ -29,22 +29,24 @@ type Tab = "pipeline" | "ledger" | "webhooks" | "aa";
 export function XRayDrawer() {
   const { xrayOpen, setXrayOpen, xrayIntentId, overview, lastSseEvent, openXRay } = useAuth();
   const [tab, setTab] = useState<Tab>("pipeline");
-  const [trace, setTrace] = useState<any>(null);
-  const [loading, setLoading] = useState(false);
+  const [traceState, setTraceState] = useState<{ intentId: string | null; trace: any }>({
+    intentId: null,
+    trace: null,
+  });
 
   const activeId = xrayIntentId || overview?.intents?.[0]?.id || null;
+  const trace = activeId && traceState.intentId === activeId ? traceState.trace : null;
+  const loading = Boolean(xrayOpen && activeId && traceState.intentId !== activeId);
 
   useEffect(() => {
     if (!xrayOpen || !activeId) return;
     let cancelled = false;
-    setLoading(true);
     apiFetch(`/api/intents/${activeId}/xray`)
       .then((res) => {
-        if (!cancelled) setTrace(res);
+        if (!cancelled) setTraceState({ intentId: activeId, trace: res });
       })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+      .catch(() => {
+        if (!cancelled) setTraceState({ intentId: activeId, trace: null });
       });
     return () => {
       cancelled = true;

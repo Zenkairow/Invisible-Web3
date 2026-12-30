@@ -12,6 +12,7 @@
     "db:push": "prisma db push",
     "db:seed": "ts-node --transpile-only src/scripts/seed.ts",
     "preflight": "ts-node --transpile-only src/scripts/preflight.ts",
+    "gen:env": "ts-node --transpile-only src/scripts/generate-env.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

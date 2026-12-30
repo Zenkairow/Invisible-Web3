@@ -26,30 +26,32 @@ interface IntentReceiptModalProps {
 }
 
 export function ReceiptModal({ intentId, invoice, payee, onClose }: IntentReceiptModalProps) {
-  const [receipt, setReceipt] = useState<any>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<{
+    intentId: string | null;
+    receipt: any;
+    error: string | null;
+  }>({ intentId: null, receipt: null, error: null });
 
   const open = Boolean(intentId || invoice);
+  const receipt = intentId && state.intentId === intentId ? state.receipt : null;
+  const error = intentId && state.intentId === intentId ? state.error : null;
+  const loading = Boolean(intentId && state.intentId !== intentId);
 
   useEffect(() => {
-    if (!intentId) {
-      setReceipt(null);
-      setError(null);
-      return;
-    }
+    if (!intentId) return;
     let cancelled = false;
-    setLoading(true);
-    setError(null);
     apiFetch<any>(`/api/intents/${intentId}/receipt`)
       .then((res) => {
-        if (!cancelled) setReceipt(res);
+        if (!cancelled) setState({ intentId, receipt: res, error: null });
       })
       .catch((err: any) => {
-        if (!cancelled) setError(err.message || "Could not load receipt");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setState({
+            intentId,
+            receipt: null,
+            error: err.message || "Could not load receipt",
+          });
+        }
       });
     return () => {
       cancelled = true;

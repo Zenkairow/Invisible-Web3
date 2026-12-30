@@ -66,6 +66,18 @@ export function requireOpsOrSandboxRead(req: Request, res: Response, next: NextF
   res.status(403).json({ error: "OPS_ADMIN privileges required" });
 }
 
+export function requireOpsOrSandboxDemo(req: Request, res: Response, next: NextFunction): void {
+  if (!req.auth) {
+    res.status(401).json({ error: "Authentication required" });
+    return;
+  }
+  if (req.auth.role === "OPS_ADMIN" || req.auth.isSandbox) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: "OPS_ADMIN privileges required" });
+}
+
 export function requireIdempotencyKey(req: Request, res: Response, next: NextFunction): void {
   const key = req.headers["idempotency-key"];
   if (typeof key !== "string" || key.trim().length < 8 || key.trim().length > 128) {

@@ -14,6 +14,7 @@ import {
   errorHandler,
   requireAuth,
   requireIdempotencyKey,
+  requireOpsOrSandboxDemo,
   requireOpsOrSandboxRead,
 } from "./middleware/auth";
 import { LedgerService } from "./modules/ledger/LedgerService";
@@ -24,6 +25,7 @@ import { EventHub } from "./modules/sse/EventHub";
 import { OutboxWorker } from "./modules/worker/OutboxWorker";
 import { ChainEventIndexer, SolvencyReconciler } from "./modules/indexer/ChainIndexer";
 import { getFxRates } from "./modules/fx/FxPriceService";
+import { HealthService } from "./modules/health/HealthService";
 import {
   computeFeeBps,
   formatAtomic,
@@ -116,10 +118,21 @@ app.get("/healthz", (_req, res) => {
 
 app.get("/readyz", async (_req, res) => {
   try {
-    await prisma.$queryRaw`SELECT 1`;
-    res.json({ ok: true, db: "connected", chainId: env.CHAIN_ID });
-  } catch (err: any) {
-    res.status(503).json({ ok: false, error: err?.message });
+    const status = await HealthService.getReadiness();
+    res.status(status.ok ? 200 : 503).json(status);
+  } catch {
+    res.status(503).json({
+      ok: false,
+      db: "error",
+      rpc: "skipped",
+      contractsConfigured: false,
+      railMode: env.FIAT_RAIL_MODE,
+      usdcMode: env.USDC_MODE,
+      fxSource: "fallback",
+      cookieSameSite: env.COOKIE_SAME_SITE,
+      uptimeSec: Math.floor(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
   }
 });
 
@@ -1055,6 +1068,23 @@ app.get("/api/ops/overview", requireAuth, requireOpsOrSandboxRead, async (_req, 
     res.json(await OpsService.getOverview());
   } catch (err) {
     next(err);
+  }
+});
+
+app.get("/api/ops/preflight", requireAuth, requireOpsOrSandboxRead, async (_req, res, next) => {
+  try {
+    res.json(await HealthService.getOpsPreflight());
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/ops/reconcile", requireAuth, requireOpsOrSandboxDemo, async (_req, res) => {
+  try {
+    const snapshot = await new SolvencyReconciler().runOnce();
+    res.json(jsonSafe({ ok: true, snapshot }));
+  } catch (err: any) {
+    res.status(503).json({ ok: false, error: err?.message || "Reconciliation failed" });
   }
 });
 
