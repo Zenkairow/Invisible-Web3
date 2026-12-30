@@ -4,40 +4,40 @@ import * as dotenv from "dotenv";
 
 dotenv.config();
 
-const ALCHEMY_API_KEY = process.env.ALCHEMY_API_KEY || "";
-let BUNDLER_PRIVATE_KEY = process.env.BUNDLER_PRIVATE_KEY || "0000000000000000000000000000000000000000000000000000000000000000";
-if (!BUNDLER_PRIVATE_KEY.startsWith("0x")) {
-  BUNDLER_PRIVATE_KEY = "0x" + BUNDLER_PRIVATE_KEY;
-}
+const SEPOLIA_RPC_URL =
+  process.env.SEPOLIA_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com";
+const RAW_DEPLOYER_KEY = process.env.DEPLOYER_PRIVATE_KEY || "";
+const DEPLOYER_PRIVATE_KEY =
+  RAW_DEPLOYER_KEY && !RAW_DEPLOYER_KEY.startsWith("0x")
+    ? `0x${RAW_DEPLOYER_KEY}`
+    : RAW_DEPLOYER_KEY;
 
 const config: HardhatUserConfig = {
   solidity: {
-    version: "0.8.19",
+    version: "0.8.24",
     settings: {
+      evmVersion: "cancun",
+      viaIR: true,
       optimizer: {
         enabled: true,
-        runs: 1000,
+        runs: 200,
       },
     },
   },
   networks: {
     hardhat: {
-      // Local development network
-    },
-    amoy: {
-      url: ALCHEMY_API_KEY ? `https://polygon-amoy.g.alchemy.com/v2/${ALCHEMY_API_KEY}` : "https://rpc-amoy.polygon.technology",
-      accounts: [BUNDLER_PRIVATE_KEY],
-      gasPrice: 26000000000
+      chainId: 31337,
+      hardfork: "cancun",
     },
     sepolia: {
-      url: ALCHEMY_API_KEY ? `https://eth-sepolia.g.alchemy.com/v2/${ALCHEMY_API_KEY}` : "https://ethereum-sepolia-rpc.publicnode.com",
-      accounts: [BUNDLER_PRIVATE_KEY]
+      chainId: 11155111,
+      url: SEPOLIA_RPC_URL,
+      accounts: DEPLOYER_PRIVATE_KEY ? [DEPLOYER_PRIVATE_KEY] : [],
     },
-    polygon: {
-      url: ALCHEMY_API_KEY ? `https://polygon-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}` : "https://rpc.ankr.com/polygon",
-      accounts: [BUNDLER_PRIVATE_KEY]
-    }
-  }
+  },
+  etherscan: {
+    apiKey: process.env.ETHERSCAN_API_KEY || "",
+  },
 };
 
 export default config;

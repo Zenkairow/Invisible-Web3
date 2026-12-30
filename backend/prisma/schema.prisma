@@ -3,133 +3,459 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
-  url      = "file:./dev.db"
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
 }
+
+// -----------------------------------------------------------------------------
+// ENUMS
+// -----------------------------------------------------------------------------
+
+enum UserRole {
+  USER
+  OPS_ADMIN
+}
+
+enum KycTier {
+  TIER_1
+  TIER_2
+  VERIFIED
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  REVENUE
+  CLEARING
+}
+
+enum Currency {
+  USDC
+  INR
+}
+
+enum EntryDirection {
+  DEBIT
+  CREDIT
+}
+
+enum IntentKind {
+  ONRAMP
+  OFFRAMP
+  P2P_TRANSFER
+  INVOICE_FUND
+  INVOICE_RELEASE
+  AGENT_SPEND
+  CREDENTIAL_MINT
+}
+
+enum IntentStatus {
+  INITIATED
+  FIAT_PENDING
+  FIAT_SETTLED
+  ONCHAIN_PENDING
+  ONCHAIN_CONFIRMED
+  SETTLED
+  COMPENSATING
+  REFUNDED
+  FAILED
+  NEEDS_REVIEW
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  DONE
+  DEAD_LETTER
+}
+
+enum InvoiceStatus {
+  OPEN
+  FUNDED
+  DELIVERED
+  DISPUTED
+  RELEASED
+  REFUNDED
+}
+
+enum ExceptionSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum ExceptionStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+// -----------------------------------------------------------------------------
+// IDENTITY & AUTH (ZERO DEV BACKDOORS)
+// -----------------------------------------------------------------------------
 
 model User {
-  id                 String    @id @default(uuid())
+  id                   String   @id @default(cuid())
+  email                String   @unique
+  phone                String?  @unique
+  passwordHash         String?
+  fullName             String
+  handle               String   @unique // e.g., aarav.iw3
+  upiVpa               String?
+  role                 UserRole @default(USER)
+  kycTier              KycTier  @default(TIER_1)
+  isEmailVerified      Boolean  @default(false)
+  isSandbox            Boolean  @default(false)
+  sandboxWorkspaceId   String?
+  sandboxExpiresAt     DateTime?
 
-  // Auth Identity (at least one required at app level)
-  email              String?   @unique
-  mobile             String?   @unique
-  passwordHash       String
+  // Deterministic ERC-4337 Smart Account
+  smartWalletAddress   String   @unique
+  walletOwnerAddress   String
+  walletOwnerKeyEnc    String?  // AES-256-GCM encrypted demo signer ref (never plaintext!)
+  walletSalt           String
+  walletDeployed       Boolean  @default(false)
 
-  // Profile
-  firstName          String?
-  lastName           String?
-  displayName        String?
+  lastLoginAt          DateTime?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
-  // KYC
-  kycStatus          String    @default("PENDING") // PENDING | SUBMITTED | VERIFIED
+  refreshSessions      RefreshSession[]
+  ledgerAccounts       LedgerAccount[]
+  intents              PaymentIntent[]
+  invoicesCreated      Invoice[]          @relation("InvoicePayee")
+  aiAgents             AIAgent[]
+  credentials          Credential[]
+  auditLogs            AuditLog[]
 
-  // UPI (user-provided payout detail, NOT identity)
-  upiId              String?
-
-  // Web3 Identity
-  smartWalletAddress String?
-  publicKey          String?
-
-  // Account State
-  isEmailVerified    Boolean   @default(false)
-  isMobileVerified   Boolean   @default(false)
-  lastLoginAt        DateTime?
-  createdAt          DateTime  @default(now())
-  updatedAt          DateTime  @updatedAt
-
-  // Relations
-  ledgers            Ledger[]
-  transactions       Transaction[]
-  invoices           Invoice[]
-  aiAgents           AIAgent[]
-  credentials        Credential[]
-  fiatDeposits       FiatDeposit[]
-  fiatWithdrawals    FiatWithdrawal[]
+  @@index([sandboxWorkspaceId])
 }
 
-model OtpVerification {
-  id        String   @id @default(uuid())
-  target    String   // email or mobile number
-  otp       String
-  purpose   String   // SIGNUP | LOGIN | LINK_ACCOUNT
-  expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+model RefreshSession {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  userAgent  String?
+  ipAddress  String?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId, expiresAt])
 }
 
-model Ledger {
-  id          String   @id @default(uuid())
-  userId      String
-  user        User     @relation(fields: [userId], references: [id])
-  amount      Float
-  description String
-  createdAt   DateTime @default(now())
+model OtpChallenge {
+  id          String    @id @default(cuid())
+  target      String
+  codeHash    String    // SHA-256(code + OTP_PEPPER) — never plaintext!
+  purpose     String    // SIGNUP | LOGIN | RESET
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([target, purpose, expiresAt])
 }
 
-model Transaction {
-  id               String   @id @default(uuid())
+// -----------------------------------------------------------------------------
+// IMMUTABLE DOUBLE-ENTRY LEDGER (ATOMIC INTEGER UNITS ONLY)
+// 1 USDC = 1_000_000 atomic units (6 decimals)
+// 1 INR  = 100 paisa (2 decimals)
+// -----------------------------------------------------------------------------
+
+model LedgerAccount {
+  id            String        @id @default(cuid())
+  code          String        @unique
+  ownerUserId   String?
+  ownerUser     User?         @relation(fields: [ownerUserId], references: [id])
+  accountType   AccountType
+  currency      Currency
+  allowNegative Boolean       @default(false)
+  cachedBalance BigInt        @default(0)
+  version       Int           @default(0)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  lines         JournalLine[]
+
+  @@index([ownerUserId, currency])
+}
+
+model JournalEntry {
+  id             String        @id @default(cuid())
+  idempotencyKey String        @unique
+  intentId       String?
+  entryType      String
+  description    String
+  txHash         String?
+  createdAt      DateTime      @default(now())
+
+  lines          JournalLine[]
+
+  @@index([intentId])
+  @@index([createdAt])
+}
+
+model JournalLine {
+  id        String         @id @default(cuid())
+  entryId   String
+  entry     JournalEntry   @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  accountId String
+  account   LedgerAccount  @relation(fields: [accountId], references: [id])
+  direction EntryDirection
+  amount    BigInt         // Always strictly positive (> 0)
+  currency  Currency
+  createdAt DateTime       @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([entryId])
+}
+
+// -----------------------------------------------------------------------------
+// UNIFIED PAYMENT INTENT STATE MACHINE & TRANSACTIONAL OUTBOX
+// -----------------------------------------------------------------------------
+
+model PaymentIntent {
+  id               String       @id @default(cuid())
+  idempotencyKey   String       @unique
   userId           String
-  user             User     @relation(fields: [userId], references: [id])
-  upiTransactionId String   @unique
-  blockchainTxHash String?
-  status           String   @default("PENDING")
-  createdAt        DateTime @default(now())
+  user             User         @relation(fields: [userId], references: [id])
+  kind             IntentKind
+  status           IntentStatus @default(INITIATED)
+
+  fiatCurrency     Currency?    @default(INR)
+  fiatAmountPaisa  BigInt?
+  cryptoAmountUsdc BigInt?      // Net or gross atomic USDC (6 decimals)
+  feeUsdc          BigInt       @default(0)
+  fxRateInrPerUsdc Decimal?     @db.Decimal(12, 4)
+  fxQuoteExpiresAt DateTime?
+
+  providerName     String?      // sandbox | razorpayx
+  providerRef      String?      @unique
+  utrRef           String?
+  upiUri           String?
+  destinationVpa   String?
+  recipientUserId  String?
+  recipientHandle  String?
+  invoiceId        String?
+  agentId          String?
+  chaosMode        String?      // Sandbox only: NORMAL | SLOW | DUPLICATE_WEBHOOK | PAYOUT_FAIL | NAME_MISMATCH
+  metadata         Json?
+
+  // X-Ray Settlement Proof Telemetry
+  userOpHash       String?
+  txHash           String?
+  blockNumber      BigInt?
+  gasPaidWei       BigInt?
+  gasPaidInrPaisa  BigInt?
+  indexerLatencyMs Int?
+  failureReason    String?
+
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  timelineEvents   IntentTimelineEvent[]
+  exception        OpsException?
+
+  @@index([userId, createdAt])
+  @@index([status, updatedAt])
+  @@index([invoiceId])
 }
+
+model IntentTimelineEvent {
+  id        String        @id @default(cuid())
+  intentId  String
+  intent    PaymentIntent @relation(fields: [intentId], references: [id], onDelete: Cascade)
+  stage     String
+  actor     String        // SYSTEM | POLICY_ENGINE | SANDBOX_PSP | WEBHOOK | WORKER | BUNDLER | INDEXER | OPS_ADMIN
+  summary   String
+  payload   Json
+  createdAt DateTime      @default(now())
+
+  @@index([intentId, createdAt])
+}
+
+model OutboxEvent {
+  id          String       @id @default(cuid())
+  eventType   String       // DISPENSE_USDC | PULL_USER_USDC | INITIATE_PAYOUT | REFUND_WITHDRAWAL | FUND_ESCROW | RELEASE_ESCROW | MINT_CREDENTIAL | SEND_EMAIL | SANDBOX_PSP_CALLBACK | P2P_SETTLE
+  intentId    String?
+  dedupeKey   String       @unique
+  payload     Json
+  status      OutboxStatus @default(PENDING)
+  attempts    Int          @default(0)
+  maxAttempts Int          @default(5)
+  nextRunAt   DateTime     @default(now())
+  lockedAt    DateTime?
+  lockedBy    String?
+  lastError   String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  @@index([status, nextRunAt])
+  @@index([intentId])
+}
+
+model WebhookReceipt {
+  id              String    @id @default(cuid())
+  provider        String
+  externalEventId String
+  signatureValid  Boolean
+  signatureHeader String?
+  eventType       String
+  payload         Json
+  status          String    // PROCESSED | DUPLICATE | REJECTED_SIGNATURE | IGNORED
+  error           String?
+  processedAt     DateTime?
+  createdAt       DateTime  @default(now())
+
+  @@unique([provider, externalEventId])
+  @@index([createdAt])
+}
+
+// -----------------------------------------------------------------------------
+// DOMAIN MODULES: INVOICES, AI AGENTS (SESSION KEYS), CREDENTIALS
+// -----------------------------------------------------------------------------
 
 model Invoice {
-  id          String   @id @default(uuid())
-  userId      String
-  user        User     @relation(fields: [userId], references: [id])
-  amount      Float
-  description String
-  clientName  String?
-  clientEmail String?
-  status      String   @default("PENDING")
-  createdAt   DateTime @default(now())
+  id              String        @id @default(cuid())
+  slug            String        @unique // Human-friendly public link /pay/[slug]
+  chainInvoiceId  String        @unique // bytes32 keccak256 hex for InvoiceEscrow.sol
+  payeeUserId     String
+  payeeUser       User          @relation("InvoicePayee", fields: [payeeUserId], references: [id])
+  clientName      String
+  clientEmail     String
+  title           String
+  description     String
+  amountUsdc      BigInt        // 6 decimals
+  feeUsdc         BigInt        @default(0)
+  amountInrQuote  BigInt?       // Paisa snapshot at creation
+  status          InvoiceStatus @default(OPEN)
+  fundingRail     String?       // UPI_AUTO | DIRECT_WALLET
+  payerAddress    String?
+  autoReleaseAt   DateTime?
+  fundedTxHash    String?
+  releasedTxHash  String?
+  disputeReason   String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([payeeUserId, createdAt])
+  @@index([status])
 }
 
 model AIAgent {
-  id            String   @id @default(uuid())
-  userId        String
-  user          User     @relation(fields: [userId], references: [id])
-  agentAddress  String
-  agentPrivKey  String
-  dailyBudget   Float
-  spentToday    Float    @default(0)
-  createdAt     DateTime @default(now())
+  id                String   @id @default(cuid())
+  userId            String
+  user              User     @relation(fields: [userId], references: [id])
+  name              String
+  purpose           String
+  sessionKeyAddress String   @unique
+  sessionKeyEnc     String   // AES-256-GCM encrypted key (never plaintext!)
+  maxPerTxUsdc      BigInt   // 6 decimals
+  dailyCapUsdc      BigInt   // 6 decimals
+  spentTodayUsdc    BigInt   @default(0)
+  windowResetAt     DateTime @default(now())
+  allowedTarget     String?
+  allowedSelector   String?
+  validUntil        DateTime
+  active            Boolean  @default(true)
+  onChainTxHash     String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([userId, active])
 }
 
 model Credential {
-  id          String   @id @default(uuid())
-  userId      String
-  user        User     @relation(fields: [userId], references: [id])
-  tokenId     Int
-  title       String
-  metadataURI String
-  isSoulbound Boolean  @default(true)
-  createdAt   DateTime @default(now())
+  id               String   @id @default(cuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id])
+  tokenId          Int?     @unique
+  credentialType   String   // VERIFIED_FREELANCER | FOUNDER_PASS | TEN_SETTLED_INVOICES
+  title            String
+  description      String
+  metadataURI      String
+  issuerSignature  String?
+  nonce            BigInt
+  mintTxHash       String?
+  isSoulbound      Boolean  @default(true)
+  revoked          Boolean  @default(false)
+  createdAt        DateTime @default(now())
+
+  @@index([userId])
 }
 
-model FiatDeposit {
-  id           String   @id @default(uuid())
-  userId       String
-  user         User     @relation(fields: [userId], references: [id])
-  amountINR    Float
-  expectedUSDC Float
-  utrNumber    String   @unique
-  status       String   @default("PENDING") // PENDING | APPROVED | REJECTED
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+// -----------------------------------------------------------------------------
+// OPS, SOLVENCY, CIRCUIT BREAKERS & INFRASTRUCTURE
+// -----------------------------------------------------------------------------
+
+model OpsException {
+  id         String            @id @default(cuid())
+  intentId   String?           @unique
+  intent     PaymentIntent?    @relation(fields: [intentId], references: [id])
+  category   String            // NAME_MISMATCH | WEBHOOK_TIMEOUT | DEAD_LETTER | VELOCITY_HOLD | SOLVENCY_DRIFT
+  severity   ExceptionSeverity @default(MEDIUM)
+  summary    String
+  details    Json?
+  status     ExceptionStatus   @default(OPEN)
+  resolvedBy String?
+  resolution String?
+  createdAt  DateTime          @default(now())
+  resolvedAt DateTime?
+
+  @@index([status, severity])
 }
 
-model FiatWithdrawal {
-  id           String   @id @default(uuid())
-  userId       String
-  user         User     @relation(fields: [userId], references: [id])
-  amountUSDC   Float
-  amountINR    Float
-  userUpiId    String
-  status       String   @default("PENDING") // PENDING | PAID | REJECTED
-  createdAt    DateTime @default(now())
+model SystemConfig {
+  key       String   @id
+  value     Json
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id])
+  action     String
+  targetType String
+  targetId   String?
+  details    Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId])
+}
+
+model IndexerCursor {
+  id           String   @id @default(cuid())
+  chainId      Int
+  contractName String
+  lastBlock    BigInt
   updatedAt    DateTime @updatedAt
+
+  @@unique([chainId, contractName])
+}
+
+model RelayerNonce {
+  address   String   @id
+  nextNonce BigInt
+  updatedAt DateTime @updatedAt
+}
+
+model SolvencySnapshot {
+  id                  String   @id @default(cuid())
+  vaultBalanceUsdc    BigInt
+  escrowBalanceUsdc   BigInt
+  ledgerLiabilityUsdc BigInt
+  reserveRatioBps     Int      // 10000 = 100.00%
+  paymasterEthWei     BigInt
+  isSolvent           Boolean
+  createdAt           DateTime @default(now())
+
+  @@index([createdAt])
 }

@@ -1,21 +1,27 @@
 {
-  "name": "smart-contracts",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "invisible-web3-contracts",
+  "version": "2.0.0",
+  "description": "Invisible Web3 v2 — ERC-4337 v0.7 Smart Contracts (Sepolia)",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "export:abis": "ts-node scripts/export-abis.ts",
+    "preflight:sepolia": "ts-node scripts/preflight-sepolia.ts",
+    "smoke:sepolia": "ts-node scripts/smoke-sepolia.ts",
+    "measure:gas": "hardhat run scripts/measure-gas.ts --network hardhat",
+    "deploy:sepolia": "hardhat run scripts/deploy-sepolia.ts --network sepolia",
+    "verify:sepolia": "hardhat run scripts/verify-sepolia.ts --network sepolia"
   },
   "devDependencies": {
-    "@nomicfoundation/hardhat-toolbox": "^3.0.0",
-    "@types/node": "^20.0.0",
-    "hardhat": "^2.19.0",
-    "ts-node": "^10.9.1",
-    "typescript": "^5.2.2"
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "@types/node": "^20.14.0",
+    "hardhat": "^2.22.10",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.5.4"
   },
   "dependencies": {
-    "@account-abstraction/contracts": "^0.6.0",
-    "@openzeppelin/contracts": "^4.9.0",
-    "dotenv": "^17.4.2"
+    "@account-abstraction/contracts": "^0.7.0",
+    "@openzeppelin/contracts": "^5.0.2",
+    "dotenv": "^16.4.5"
   }
 }
