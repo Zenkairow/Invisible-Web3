@@ -1,16 +1,47 @@
-version: '3.8'
 services:
   postgres:
-    image: postgres:15
-    container_name: web3_postgres
+    image: postgres:16-alpine
+    container_name: iw3-postgres
     environment:
-      POSTGRES_USER: root
-      POSTGRES_PASSWORD: rootpassword
-      POSTGRES_DB: upi_web3
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+      POSTGRES_DB: invisible_web3
     ports:
       - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - iw3_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/invisible_web3?schema=public
+      PORT: 4000
+      RUN_EMBEDDED_WORKER: "true"
+    ports:
+      - "4000:4000"
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+    depends_on:
+      - api
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:4000
+    command: sh -c "npm install --no-audit --no-fund && npm run build && npm start"
+    ports:
+      - "3000:3000"
 
 volumes:
-  pgdata:
+  iw3_pgdata:

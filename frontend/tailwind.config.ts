@@ -9,16 +9,23 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        background: "#0A0A0A",
-        foreground: "#ffffff",
-        primary: {
-          DEFAULT: "#6366F1", // Electric Indigo
-          foreground: "#ffffff",
+        canvas: "#090B0E",
+        surface: "#10141B",
+        elevated: "#161B24",
+        line: "#222A36",
+        ink: "#F4F6F9",
+        muted: "#8B95A7",
+        accent: {
+          DEFAULT: "#10B981",
+          dim: "rgba(16, 185, 129, 0.12)",
+          hover: "#0EA472",
         },
-        success: {
-          DEFAULT: "#10B981", // Emerald
-          foreground: "#ffffff",
-        },
+        warn: "#F59E0B",
+        danger: "#F43F5E",
+      },
+      fontFamily: {
+        sans: ["var(--font-geist-sans)", "system-ui", "sans-serif"],
+        mono: ["var(--font-geist-mono)", "ui-monospace", "monospace"],
       },
     },
   },

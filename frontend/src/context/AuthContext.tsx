@@ -1,110 +1,200 @@
 "use client";
 
-import { createContext, useContext, useState, useEffect, ReactNode } from "react";
-import axios, { AxiosInstance } from "axios";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { API_BASE, apiFetch, getAccessToken, setAccessToken } from "@/lib/api";
 
-interface UserProfile {
+export interface UserProfile {
   id: string;
-  email: string | null;
-  mobile: string | null;
-  firstName: string | null;
-  lastName: string | null;
-  displayName: string | null;
-  kycStatus: string;
-  isEmailVerified: boolean;
-  isMobileVerified: boolean;
-  smartWalletAddress: string | null;
-  upiId?: string | null;
+  email: string;
+  fullName: string;
+  handle: string;
+  upiVpa?: string | null;
+  role: "USER" | "OPS_ADMIN";
+  isSandbox: boolean;
+  sandboxWorkspaceId?: string | null;
+  smartWalletAddress: string;
 }
 
-interface AuthContextType {
+export interface DashboardOverview {
+  user: UserProfile;
+  fxRateInrPerUsdc: number;
+  balances: {
+    availableUsdc: string;
+    pendingUsdc: string;
+    withdrawalHoldUsdc: string;
+    escrowHoldUsdc: string;
+    availableUsdcFormatted: string;
+    pendingUsdcFormatted: string;
+    withdrawalHoldUsdcFormatted: string;
+    availableInrFormatted: string;
+  };
+  intents: any[];
+  invoices: any[];
+  agents: any[];
+  credentials: any[];
+  personas: Array<{ id: string; fullName: string; handle: string; email: string }>;
+  railMode: string;
+  usdcMode: string;
+  chainId: number;
+}
+
+interface AuthContextValue {
   user: UserProfile | null;
-  token: string | null;
-  isAuthenticated: boolean;
-  isLoading: boolean;
-  login: (token: string, user: UserProfile) => void;
-  logout: () => void;
-  updateUser: (user: UserProfile) => void;
-  apiClient: AxiosInstance;
+  overview: DashboardOverview | null;
+  loading: boolean;
+  xrayOpen: boolean;
+  xrayIntentId: string | null;
+  setXrayOpen: (open: boolean) => void;
+  openXRay: (intentId?: string | null) => void;
+  refreshOverview: () => Promise<void>;
+  launchSandbox: () => Promise<{ sampleInvoiceSlug?: string }>;
+  switchPersona: (targetUserId: string) => Promise<void>;
+  setSession: (token: string, user: UserProfile) => void;
+  logout: () => Promise<void>;
+  lastSseEvent: { type: string; data: any; ts: number } | null;
 }
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+const AuthContext = createContext<AuthContextValue | null>(null);
 
-const API_BASE = "/api";
-
-export function AuthProvider({ children }: { children: ReactNode }) {
+export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [token, setToken] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
-
-  const apiClient = axios.create({ baseURL: API_BASE });
-  
-  apiClient.interceptors.request.use((config) => {
-    const currentToken = token || (typeof window !== 'undefined' ? localStorage.getItem('iw3_token') : null);
-    if (currentToken) {
-      config.headers.Authorization = `Bearer ${currentToken}`;
-    }
-    return config;
-  });
-
-  apiClient.interceptors.response.use(
-    (response) => response,
-    (error) => {
-      if (error.response?.status === 401) {
-        logout();
-      }
-      return Promise.reject(error);
-    }
+  const [overview, setOverview] = useState<DashboardOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [xrayOpen, setXrayOpen] = useState(false);
+  const [xrayIntentId, setXrayIntentId] = useState<string | null>(null);
+  const [lastSseEvent, setLastSseEvent] = useState<{ type: string; data: any; ts: number } | null>(
+    null
   );
 
-  useEffect(() => {
-    const savedToken = localStorage.getItem('iw3_token');
-    const savedUser = localStorage.getItem('iw3_user');
-    
-    if (savedToken && savedUser) {
-      try {
-        const parsed = JSON.parse(savedUser);
-        setToken(savedToken);
-        setUser(parsed);
-      } catch {
-        localStorage.removeItem('iw3_token');
-        localStorage.removeItem('iw3_user');
-      }
+  const refreshOverview = useCallback(async () => {
+    const token = getAccessToken();
+    if (!token) {
+      setLoading(false);
+      return;
     }
-    setIsLoading(false);
+    try {
+      const data = await apiFetch<DashboardOverview>("/api/dashboard/overview");
+      setOverview(data);
+      setUser(data.user);
+      if (!xrayIntentId && data.intents?.length > 0) {
+        setXrayIntentId(data.intents[0].id);
+      }
+    } catch {
+      setAccessToken(null);
+      setUser(null);
+      setOverview(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [xrayIntentId]);
+
+  useEffect(() => {
+    refreshOverview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const login = (newToken: string, newUser: UserProfile) => {
-    setToken(newToken);
-    setUser(newUser);
-    localStorage.setItem('iw3_token', newToken);
-    localStorage.setItem('iw3_user', JSON.stringify(newUser));
-  };
+  // Single unified SSE stream (zero polling!)
+  useEffect(() => {
+    const token = getAccessToken();
+    if (!user || !token) return;
+    const url = `${API_BASE}/api/events?token=${encodeURIComponent(token)}`;
+    const es = new EventSource(url, { withCredentials: true });
 
-  const logout = () => {
-    setToken(null);
+    const handle = (type: string) => (ev: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(ev.data);
+        setLastSseEvent({ type, data: parsed, ts: Date.now() });
+        if (
+          type === "intent.updated" ||
+          type === "ledger.updated" ||
+          type === "invoice.updated"
+        ) {
+          refreshOverview();
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+
+    const events = [
+      "intent.updated",
+      "xray.trace",
+      "ledger.updated",
+      "invoice.updated",
+      "ops.solvency",
+      "ops.exception",
+    ];
+    events.forEach((t) => es.addEventListener(t, handle(t)));
+    return () => es.close();
+  }, [user, refreshOverview]);
+
+  const setSession = useCallback((token: string, nextUser: UserProfile) => {
+    setAccessToken(token);
+    setUser(nextUser);
+    setLoading(false);
+  }, []);
+
+  const launchSandbox = useCallback(async () => {
+    const res = await apiFetch<any>("/api/auth/sandbox", { method: "POST" });
+    setAccessToken(res.accessToken);
+    setUser(res.user);
+    await refreshOverview();
+    return { sampleInvoiceSlug: res.sampleInvoiceSlug };
+  }, [refreshOverview]);
+
+  const switchPersona = useCallback(
+    async (targetUserId: string) => {
+      const res = await apiFetch<any>("/api/auth/sandbox/switch", {
+        method: "POST",
+        body: JSON.stringify({ targetUserId }),
+      });
+      setAccessToken(res.accessToken);
+      setUser(res.user);
+      setXrayIntentId(null);
+      await refreshOverview();
+    },
+    [refreshOverview]
+  );
+
+  const logout = useCallback(async () => {
+    await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setAccessToken(null);
     setUser(null);
-    localStorage.removeItem('iw3_token');
-    localStorage.removeItem('iw3_user');
-  };
+    setOverview(null);
+    setXrayOpen(false);
+    setXrayIntentId(null);
+  }, []);
 
-  const updateUser = (updatedUser: UserProfile) => {
-    setUser(updatedUser);
-    localStorage.setItem('iw3_user', JSON.stringify(updatedUser));
-  };
+  const openXRay = useCallback((intentId?: string | null) => {
+    if (intentId) setXrayIntentId(intentId);
+    setXrayOpen(true);
+  }, []);
 
   return (
-    <AuthContext.Provider value={{
-      user, token, isAuthenticated: !!token && !!user,
-      isLoading, login, logout, updateUser, apiClient,
-    }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        overview,
+        loading,
+        xrayOpen,
+        xrayIntentId,
+        setXrayOpen,
+        openXRay,
+        refreshOverview,
+        launchSandbox,
+        switchPersona,
+        setSession,
+        logout,
+        lastSseEvent,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
 }
 
 export function useAuth() {
-  const context = useContext(AuthContext);
-  if (!context) throw new Error("useAuth must be used within AuthProvider");
-  return context;
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used inside AuthProvider");
+  return ctx;
 }

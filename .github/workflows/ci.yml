@@ -1,0 +1,68 @@
+name: Invisible Web3 v2 CI
+
+on:
+  push:
+    branches: [main, feat/v2-redesign]
+  pull_request:
+    branches: [main]
+
+jobs:
+  smart-contracts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: smart-contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npx hardhat compile
+      - run: npx hardhat test
+
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npx prisma validate
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/invisible_web3?schema=public
+      - run: npm run build
+      - run: npm test
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
+
+  secret-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject committed .env files or leaked Hardhat keys
+        run: |
+          if find . -maxdepth 3 -name ".env" | grep -q .; then
+            echo "ERROR: .env file committed!"
+            exit 1
+          fi
+          if git grep -n "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" -- ':!backend/src/config/env.ts' ':!README.md'; then
+            echo "ERROR: Hardhat default private key leaked!"
+            exit 1
+          fi
