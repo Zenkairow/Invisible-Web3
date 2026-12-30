@@ -12,7 +12,7 @@ interface IClaimable {
  * @notice Adversarial ERC-20 attempting to re-enter InvoiceEscrow.claim() during transfer.
  */
 contract ReentrantToken is ERC20 {
-    address public target;
+    address public escrowTarget;
     bool public attackArmed;
     uint256 public reenterAttempts;
 
@@ -23,16 +23,16 @@ contract ReentrantToken is ERC20 {
     }
 
     function armAttack(address _target) external {
-        target = _target;
+        escrowTarget = _target;
         attackArmed = true;
     }
 
     function _update(address from, address to, uint256 value) internal override {
         super._update(from, to, value);
-        if (attackArmed && from == target && reenterAttempts == 0) {
+        if (attackArmed && from == escrowTarget && reenterAttempts == 0) {
             reenterAttempts++;
             attackArmed = false;
-            try IClaimable(target).claim() {
+            try IClaimable(escrowTarget).claim() {
                 revert("Reentrancy succeeded!");
             } catch {
                 // Expected: ReentrancyGuard blocked it

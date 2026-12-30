@@ -215,7 +215,7 @@ describe("HTTP API security, Idempotency-Key, cross-workspace isolation & HMAC w
     const wsA = await resA.json();
     const wsB = await resB.json();
 
-    // 1. Cross-workspace persona switch blocked
+    // 1. Cross-workspace persona switch blocked (strict HTTP 403)
     const rSwitch = await fetch(`${baseUrl}/api/auth/sandbox/switch`, {
       method: "POST",
       headers: {
@@ -224,8 +224,7 @@ describe("HTTP API security, Idempotency-Key, cross-workspace isolation & HMAC w
       },
       body: JSON.stringify({ targetUserId: wsB.user.id }),
     });
-    expect(rSwitch.status).toBeGreaterThanOrEqual(400);
-    expect(rSwitch.status).toBeLessThan(500);
+    expect(rSwitch.status).toBe(403);
 
     // 2. Cross-workspace intent X-Ray trace blocked (403)
     const bIntent = await mockDb.paymentIntent.findFirst({ where: { userId: wsB.user.id } });

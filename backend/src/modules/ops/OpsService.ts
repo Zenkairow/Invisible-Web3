@@ -7,8 +7,10 @@ import {
   CircuitBreakers,
   getCircuitBreakers,
 } from "../intents/IntentService";
+import { buildCsv, escapeCsvCell } from "../../utils/csv";
 import { jsonSafe } from "../../utils/money";
 
+export { escapeCsvCell };
 export const PAYMASTER_LOW_ETH_THRESHOLD_WEI = ethers.parseEther("0.05");
 
 export class OpsService {
@@ -183,5 +185,77 @@ export class OpsService {
       }),
     ]);
     return jsonSafe(updated[0]);
+  }
+
+  static async exportAuditCsv(): Promise<string> {
+    const rows = await prisma.auditLog.findMany({
+      orderBy: { createdAt: "desc" },
+      take: 1000,
+      include: { actor: { select: { email: true, fullName: true, role: true } } },
+    });
+
+    return buildCsv(
+      [
+        "id",
+        "createdAt",
+        "action",
+        "targetType",
+        "targetId",
+        "actorEmail",
+        "actorRole",
+        "ipAddress",
+        "details",
+      ],
+      rows.map((r) => [
+        r.id,
+        r.createdAt,
+        r.action,
+        r.targetType,
+        r.targetId ?? "",
+        r.actor?.email ?? "",
+        r.actor?.role ?? "",
+        r.ipAddress ?? "",
+        r.details ?? "",
+      ])
+    );
+  }
+
+  static async exportLedgerCsv(): Promise<string> {
+    const rows = await prisma.journalLine.findMany({
+      orderBy: { createdAt: "desc" },
+      take: 2000,
+      include: { entry: true, account: true },
+    });
+
+    return buildCsv(
+      [
+        "entryId",
+        "createdAt",
+        "entryType",
+        "idempotencyKey",
+        "intentId",
+        "accountCode",
+        "accountType",
+        "direction",
+        "currency",
+        "amountAtomic",
+        "txHash",
+        "description",
+      ],
+      rows.map((line) => [
+        line.entryId,
+        line.createdAt,
+        line.entry.entryType,
+        line.entry.idempotencyKey,
+        line.entry.intentId ?? "",
+        line.account.code,
+        line.account.accountType,
+        line.direction,
+        line.currency,
+        line.amount,
+        line.entry.txHash ?? "",
+        line.entry.description,
+      ])
+    );
   }
 }

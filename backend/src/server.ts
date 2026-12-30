@@ -23,6 +23,7 @@ import { OpsService } from "./modules/ops/OpsService";
 import { EventHub } from "./modules/sse/EventHub";
 import { OutboxWorker } from "./modules/worker/OutboxWorker";
 import { ChainEventIndexer, SolvencyReconciler } from "./modules/indexer/ChainIndexer";
+import { getFxRates } from "./modules/fx/FxPriceService";
 import {
   computeFeeBps,
   formatAtomic,
@@ -124,10 +125,11 @@ app.get("/readyz", async (_req, res) => {
 
 app.get("/api/public/metrics", async (_req, res, next) => {
   try {
-    const [chain, liability, intentCount] = await Promise.all([
+    const [chain, liability, intentCount, fx] = await Promise.all([
       readOnChainSolvencyMetrics(),
       LedgerService.getTotalUserLiabilityUsdc(prisma),
       prisma.paymentIntent.count({ where: { status: "SETTLED" } }),
+      getFxRates(),
     ]);
     const totalAssets = chain.vaultBalanceUsdc + chain.escrowBalanceUsdc;
     const reserveRatio =
@@ -142,6 +144,14 @@ app.get("/api/public/metrics", async (_req, res, next) => {
         reserveRatioPct: Math.min(reserveRatio, 999.99).toFixed(2),
         settledCount: intentCount,
         totalSponsoredOps: Number(chain.totalSponsoredOps),
+        fxRateInrPerUsdc: fx.inrPerUsdc,
+        fxRateInrPerEth: fx.inrPerEth,
+        fxMeta: {
+          source: fx.source,
+          updatedAt: fx.updatedAt,
+          inrPerUsdc: fx.inrPerUsdc,
+          inrPerEth: fx.inrPerEth,
+        },
         contracts: {
           entryPoint: env.ENTRY_POINT_ADDRESS,
           accountFactory: env.ACCOUNT_FACTORY_ADDRESS || null,
@@ -523,10 +533,56 @@ app.get("/api/events", requireAuth, (req, res) => {
   req.on("close", unregister);
 });
 
+app.get("/api/profile", requireAuth, async (req, res, next) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.auth!.userId } });
+    if (!user) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    res.json({ user: sanitizeUser(user) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch("/api/profile", requireAuth, async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        fullName: z.string().trim().min(2).max(80).optional(),
+        upiVpa: z
+          .string()
+          .trim()
+          .min(3)
+          .max(80)
+          .regex(/^[a-zA-Z0-9._-]+@[a-zA-Z0-9]+$/, "Enter a valid UPI ID (e.g. name@okicici)")
+          .nullable()
+          .optional(),
+      })
+      .refine((v) => v.fullName !== undefined || v.upiVpa !== undefined, {
+        message: "Provide fullName or upiVpa to update",
+      })
+      .parse(req.body);
+
+    const data: { fullName?: string; upiVpa?: string | null } = {};
+    if (body.fullName !== undefined) data.fullName = body.fullName;
+    if (body.upiVpa !== undefined) data.upiVpa = body.upiVpa;
+
+    const updated = await prisma.user.update({
+      where: { id: req.auth!.userId },
+      data,
+    });
+    res.json({ user: sanitizeUser(updated) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get("/api/dashboard/overview", requireAuth, async (req, res, next) => {
   try {
     const userId = req.auth!.userId;
-    const [user, balances, intents, invoices, agents, credentials, sandboxUsers] =
+    const [user, balances, intents, invoices, agents, credentials, sandboxUsers, fx] =
       await Promise.all([
         prisma.user.findUniqueOrThrow({ where: { id: userId } }),
         LedgerService.getUserBalances(prisma, userId),
@@ -567,9 +623,10 @@ app.get("/api/dashboard/overview", requireAuth, async (req, res, next) => {
               select: { id: true, fullName: true, handle: true, email: true },
             })
           : Promise.resolve([]),
+        getFxRates(),
       ]);
 
-    const fxRate = env.DEFAULT_INR_PER_USDC;
+    const fxRate = fx.inrPerUsdc;
     const availableInrPaisa =
       (balances.availableUsdc * BigInt(Math.round(fxRate * 10_000))) / 100_000_000n;
 
@@ -577,6 +634,11 @@ app.get("/api/dashboard/overview", requireAuth, async (req, res, next) => {
       jsonSafe({
         user: sanitizeUser(user),
         fxRateInrPerUsdc: fxRate,
+        fxMeta: {
+          source: fx.source,
+          updatedAt: fx.updatedAt,
+          inrPerEth: fx.inrPerEth,
+        },
         balances: {
           ...balances,
           availableUsdcFormatted: formatAtomic(balances.availableUsdc, 6, 2),
@@ -1007,6 +1069,30 @@ app.get("/api/ops/webhooks", requireAuth, requireOpsOrSandboxRead, async (req, r
       })
       .parse(req.query);
     res.json(await OpsService.getWebhooks(query));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/ops/export/audit.csv", requireAuth, requireOpsOrSandboxRead, async (_req, res, next) => {
+  try {
+    const csv = await OpsService.exportAuditCsv();
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="audit-log.csv"');
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.send(csv);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/ops/export/ledger.csv", requireAuth, requireOpsOrSandboxRead, async (_req, res, next) => {
+  try {
+    const csv = await OpsService.exportLedgerCsv();
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="ledger-journal.csv"');
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.send(csv);
   } catch (err) {
     next(err);
   }

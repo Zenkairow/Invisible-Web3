@@ -13,6 +13,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  User,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -26,6 +27,7 @@ const NAV_ITEMS = [
   { href: "/agents", label: "AI Agents", icon: Bot },
   { href: "/credentials", label: "Credentials", icon: ShieldCheck },
   { href: "/ops", label: "Ops Console", icon: Activity },
+  { href: "/profile", label: "Profile", icon: User },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {

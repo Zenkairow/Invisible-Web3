@@ -15,6 +15,7 @@ import {
 } from "../aa/BundlerClient";
 import { appendTimeline } from "../intents/IntentService";
 import { EventHub } from "../sse/EventHub";
+import { getFxRates } from "../fx/FxPriceService";
 import { computeGasInrPaisa, formatAtomic } from "../../utils/money";
 
 const WORKER_ID = `worker_${process.pid}_${crypto.randomBytes(2).toString("hex")}`;
@@ -191,6 +192,7 @@ export class OutboxWorker {
       feeUsdc
     );
     const latencyMs = Date.now() - startedAt;
+    const fx = await getFxRates();
 
     await prisma.$transaction(async (tx) => {
       await LedgerService.postJournal(tx, {
@@ -226,7 +228,7 @@ export class OutboxWorker {
           txHash: proof.txHash,
           blockNumber: proof.blockNumber,
           gasPaidWei: proof.gasPaidWei,
-          gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, getEnv().DEFAULT_INR_PER_ETH),
+          gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, fx.inrPerEth),
           indexerLatencyMs: latencyMs,
         },
       });
@@ -277,6 +279,7 @@ export class OutboxWorker {
       data: callData,
     });
 
+    const fx = await getFxRates();
     const providerRef = `sbx_pay_${crypto.randomBytes(6).toString("hex")}`;
     await prisma.paymentIntent.update({
       where: { id: intentId },
@@ -287,7 +290,7 @@ export class OutboxWorker {
         txHash: proof.txHash,
         blockNumber: proof.blockNumber,
         gasPaidWei: proof.gasPaidWei,
-        gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, env.DEFAULT_INR_PER_ETH),
+        gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, fx.inrPerEth),
       },
     });
 
@@ -401,6 +404,7 @@ export class OutboxWorker {
       autoReleaseAtSec: autoReleaseSec,
     });
 
+    const fx = await getFxRates();
     await prisma.$transaction([
       prisma.invoice.update({
         where: { id: invoice.id },
@@ -418,7 +422,7 @@ export class OutboxWorker {
           txHash: proof.txHash,
           blockNumber: proof.blockNumber,
           gasPaidWei: proof.gasPaidWei,
-          gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, getEnv().DEFAULT_INR_PER_ETH),
+          gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, fx.inrPerEth),
           indexerLatencyMs: 118,
         },
       }),
@@ -465,6 +469,7 @@ export class OutboxWorker {
       data: callData,
     });
 
+    const fx = await getFxRates();
     await prisma.paymentIntent.update({
       where: { id: intentId },
       data: {
@@ -473,7 +478,7 @@ export class OutboxWorker {
         txHash: proof.txHash,
         blockNumber: proof.blockNumber,
         gasPaidWei: proof.gasPaidWei,
-        gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, env.DEFAULT_INR_PER_ETH),
+        gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, fx.inrPerEth),
         indexerLatencyMs: Date.now() - started,
       },
     });
@@ -525,7 +530,8 @@ export class OutboxWorker {
       target: agent.allowedTarget || env.USDC_ADDRESS || vendorAddress,
       data: callData,
     });
-    const gasPaidInrPaisa = computeGasInrPaisa(proof.gasPaidWei, env.DEFAULT_INR_PER_ETH);
+    const fx = await getFxRates();
+    const gasPaidInrPaisa = computeGasInrPaisa(proof.gasPaidWei, fx.inrPerEth);
 
     await prisma.paymentIntent.update({
       where: { id: intentId },

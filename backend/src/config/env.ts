@@ -17,9 +17,8 @@ function normalizeHexKey(val?: string): string | undefined {
   return val.trim().replace(/^0x/i, "").toLowerCase();
 }
 
-const isProd = process.env.NODE_ENV === "production";
-
-const envSchema = z.object({
+const envSchema = z
+  .object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   PORT: z.coerce.number().int().positive().default(4000),
   APP_URL: z.string().url().default("http://localhost:3000"),
@@ -28,16 +27,16 @@ const envSchema = z.object({
   DATABASE_URL: z.string().min(1).default("postgresql://postgres:postgres@localhost:5432/invisible_web3"),
 
   JWT_ACCESS_SECRET: z.string().min(16).default(() =>
-    isProd ? "" : crypto.randomBytes(32).toString("hex")
+    process.env.NODE_ENV === "production" ? "" : crypto.randomBytes(32).toString("hex")
   ),
   OTP_PEPPER: z.string().min(16).default(() =>
-    isProd ? "" : crypto.randomBytes(32).toString("hex")
+    process.env.NODE_ENV === "production" ? "" : crypto.randomBytes(32).toString("hex")
   ),
   SESSION_KEY_ENCRYPTION_KEY: z.string().min(32).default(() =>
-    isProd ? "" : crypto.randomBytes(32).toString("hex")
+    process.env.NODE_ENV === "production" ? "" : crypto.randomBytes(32).toString("hex")
   ),
   WEBHOOK_HMAC_SECRET: z.string().min(16).default(() =>
-    isProd ? "" : crypto.randomBytes(32).toString("hex")
+    process.env.NODE_ENV === "production" ? "" : crypto.randomBytes(32).toString("hex")
   ),
 
   RUN_EMBEDDED_WORKER: z
@@ -82,7 +81,25 @@ const envSchema = z.object({
   INVOICE_ESCROW_ADDRESS: z.string().optional().default(""),
   CREDENTIAL_REGISTRY_ADDRESS: z.string().optional().default(""),
   USDC_ADDRESS: z.string().optional().default(""),
-});
+})
+  .superRefine((val, ctx) => {
+    // Zod v4 .default() short-circuits field validators, so explicitly enforce fail-closed secret lengths.
+    const secretChecks: Array<[string, string, number]> = [
+      ["JWT_ACCESS_SECRET", val.JWT_ACCESS_SECRET, 16],
+      ["OTP_PEPPER", val.OTP_PEPPER, 16],
+      ["SESSION_KEY_ENCRYPTION_KEY", val.SESSION_KEY_ENCRYPTION_KEY, 32],
+      ["WEBHOOK_HMAC_SECRET", val.WEBHOOK_HMAC_SECRET, 16],
+    ];
+    for (const [key, secret, minLen] of secretChecks) {
+      if (!secret || secret.length < minLen) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message: `${key} must be at least ${minLen} characters when NODE_ENV=${val.NODE_ENV}`,
+        });
+      }
+    }
+  });
 
 export type AppEnv = z.infer<typeof envSchema>;
 

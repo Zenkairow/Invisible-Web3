@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { ethers } from "ethers";
 import { prisma } from "../../db/prisma";
-import { getEnv, hasOnChainConfig } from "../../config/env";
+import { getEnv } from "../../config/env";
 import {
   LedgerService,
   SYSTEM_ACCOUNTS,
@@ -1073,6 +1073,7 @@ export class IntentService {
           details: jsonSafe({
             invoiceId: inv.id,
             slug: inv.slug,
+            workspaceId: invoice.payeeUser.sandboxWorkspaceId ?? null,
             amountUsdc: inv.amountUsdc,
             raisedBy: caller.userId,
             reason,
@@ -1234,7 +1235,7 @@ export class IntentService {
     let verifiedPayer = params.payerAddress;
     let verifiedOnChain = false;
 
-    if (hasOnChainConfig() && env.INVOICE_ESCROW_ADDRESS) {
+    if (ethers.isAddress(env.INVOICE_ESCROW_ADDRESS) && Boolean(env.SEPOLIA_RPC_URL)) {
       const provider = getSepoliaProvider();
       const receipt = await provider.getTransactionReceipt(params.txHash);
       if (!receipt) {

@@ -438,6 +438,71 @@ describe("Invisible Web3 v2 — Smart Contract Suite (ERC-4337 v0.7)", () => {
       expect(await ethers.provider.getBalance(bob.address)).to.equal(bobBefore);
     });
 
+    it("enforces maxPerTxUsdc and dailyCapUsdc on transferFrom for open-selector session keys", async () => {
+      const {
+        entryPoint,
+        usdc,
+        aliceOwner,
+        bob,
+        aiAgent,
+        attacker,
+        account,
+        accountAddr,
+        usdcAddr,
+        sendSponsoredUserOp,
+      } = await deployFundedAccountFixture();
+
+      await usdc.mint(bob.address, USDC(100));
+      await usdc.connect(bob).approve(accountAddr, USDC(100));
+
+      const now = await time.latest();
+      // Open selector (0x00000000) specifically exercises transferFrom decoding defense
+      await account
+        .connect(aliceOwner)
+        .setSessionKey(aiAgent.address, now + 3600, USDC(25), USDC(40), usdcAddr, "0x00000000");
+
+      // Over per-tx limit (30 > 25) via transferFrom reverts cleanly
+      const tf30 = usdc.interface.encodeFunctionData("transferFrom", [
+        bob.address,
+        attacker.address,
+        USDC(30),
+      ]);
+      const exec30 = account.interface.encodeFunctionData("execute", [usdcAddr, 0, tf30]);
+      const blockedTx = await sendSponsoredUserOp({ callData: exec30, intentId: "tf_over_pertx" });
+      const blockedReceipt = await blockedTx.wait();
+      const blockedOutcome = parseUserOpOutcome(blockedReceipt, entryPoint.interface, account.interface);
+      expect(blockedOutcome.success).to.equal(false);
+      expect(blockedOutcome.revertErrorName).to.equal("SessionPerTxLimitExceeded");
+      expect(await usdc.balanceOf(attacker.address)).to.equal(0n);
+
+      // Within caps (20 <= 25) via transferFrom succeeds and consumes daily window quota
+      const tf20 = usdc.interface.encodeFunctionData("transferFrom", [
+        bob.address,
+        attacker.address,
+        USDC(20),
+      ]);
+      const exec20 = account.interface.encodeFunctionData("execute", [usdcAddr, 0, tf20]);
+      const okTx = await sendSponsoredUserOp({ callData: exec20, intentId: "tf_allowed" });
+      const okReceipt = await okTx.wait();
+      const okOutcome = parseUserOpOutcome(okReceipt, entryPoint.interface, account.interface);
+      expect(okOutcome.success).to.equal(true);
+      expect(await usdc.balanceOf(attacker.address)).to.equal(USDC(20));
+
+      // Second transferFrom (20 + 25 = 45 > 40) reverts with SessionDailyCapExceeded
+      const tf25 = usdc.interface.encodeFunctionData("transferFrom", [
+        bob.address,
+        attacker.address,
+        USDC(25),
+      ]);
+      const exec25 = account.interface.encodeFunctionData("execute", [usdcAddr, 0, tf25]);
+      const capTx = await sendSponsoredUserOp({ callData: exec25, intentId: "tf_over_daily" });
+      const capReceipt = await capTx.wait();
+      const capOutcome = parseUserOpOutcome(capReceipt, entryPoint.interface, account.interface);
+      expect(capOutcome.success).to.equal(false);
+      expect(capOutcome.revertErrorName).to.equal("SessionDailyCapExceeded");
+      expect(await usdc.balanceOf(attacker.address)).to.equal(USDC(20));
+    });
+
     it("resets the rolling 24h session dailyCap window after time.increase(86401)", async () => {
       const {
         entryPoint,

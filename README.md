@@ -6,8 +6,8 @@
 [![Solidity](https://img.shields.io/badge/Solidity-0.8.24%20(Cancun)-363636?style=flat-square&logo=solidity)](smart-contracts/)
 [![ERC-4337](https://img.shields.io/badge/ERC--4337-EntryPoint%20v0.7-10B981?style=flat-square)](smart-contracts/contracts/aa/)
 [![PostgreSQL](https://img.shields.io/badge/Ledger-PostgreSQL%20Double--Entry-336791?style=flat-square&logo=postgresql)](backend/prisma/schema.prisma)
-[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2014.2.35-000000?style=flat-square&logo=next.js)](frontend/)
-[![Tests](https://img.shields.io/badge/Tests-31%20Hardhat%20%7C%2055%20Vitest-10B981?style=flat-square)](.github/workflows/ci.yml)
+[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2015.5.31-000000?style=flat-square&logo=next.js)](frontend/)
+[![Tests](https://img.shields.io/badge/Tests-32%20Hardhat%20%7C%2065%20Vitest-10B981?style=flat-square)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 ---
@@ -30,7 +30,7 @@ v1 proved that non-crypto users could transact on-chain without seed phrases or 
 
 ```mermaid
 flowchart LR
-    UI["Next.js 14 Fintech UI\n+ Live X-Ray Drawer"] --> API["Express + Zod API\n(Idempotency · Auth · SSE)"]
+    UI["Next.js 15 Fintech UI\n+ Live X-Ray Drawer"] --> API["Express + Zod v4 API\n(Idempotency · Auth · SSE)"]
     API --> DB[("PostgreSQL 16\nDouble-Entry Ledger\n+ Outbox Queue")]
     PSP["Sandbox PSP Simulator\n(or RazorpayX)"] -- "HMAC-SHA256 Webhooks" --> API
     W["Async Outbox Worker\n(SKIP LOCKED · Sagas)"] --> DB
@@ -45,9 +45,9 @@ flowchart LR
 ## Monorepo Layout
 
 ```
-├── smart-contracts/   # Solidity 0.8.24, OpenZeppelin v5, ERC-4337 v0.7, 31 Hardhat tests, ABI export & Sepolia scripts
-├── backend/           # Express + TS API, Prisma/Postgres ledger, ChainEventIndexer, OutboxWorker, 55 Vitest tests
-├── frontend/          # Next.js 14.2.35 App Router fintech UI + X-Ray drawer + EIP-1193 Sepolia wallet checkout
+├── smart-contracts/   # Solidity 0.8.24, OpenZeppelin v5, ERC-4337 v0.7, 32 Hardhat tests, preflight, ABI export & Sepolia scripts
+├── backend/           # Express + Zod v4 API, Prisma/Postgres ledger, FxPriceService, CSV exports, ChainEventIndexer, 65 Vitest tests
+├── frontend/          # Next.js 15.5.31 App Router fintech UI + /profile + CSV exports + X-Ray drawer + EIP-1193 checkout
 ├── docs/              # Technical dossier, chronological project log & roadmap
 ├── docker-compose.yml # Local PostgreSQL 16 + optional full-stack containers
 └── .github/workflows/ # CI (Hardhat + Vitest + Next.js strict build + secret-leak guard)
@@ -69,8 +69,10 @@ docker compose up -d postgres
 cd smart-contracts
 npm install
 npx hardhat compile
-npx hardhat test        # 31/31 passing (core + adversarial)
+npx hardhat test        # 32/32 passing (core + adversarial + transferFrom cap)
+npx tsc --noEmit        # 0 errors across contracts/scripts/test/typechain-types
 npm run export:abis     # writes public ABIs to backend & frontend
+npm run preflight:sepolia # checks RPC, non-Hardhat key, balance & checksums
 ```
 
 ### 3. Backend (API + Embedded Settlement Worker)
@@ -81,7 +83,8 @@ cp .env.example .env
 npm install
 npx prisma db push
 npm run db:seed
-npm test                # 55/55 passing (offline in-memory harness)
+npm test                # 65/65 passing across 7 suites (vitest 5, offline harness)
+npm run preflight       # validates env, banned keys, DB & Sepolia RPC
 npm run dev
 ```
 
@@ -106,6 +109,7 @@ Open `http://localhost:3000` and click **Try Instant Founder Demo** — zero sig
 2. **Deploy, export ABIs & verify v2 contracts on Ethereum Sepolia:**
    Configure `smart-contracts/.env` (with `DEPLOYER_PRIVATE_KEY`, role addresses, `SEPOLIA_RPC_URL`, `ETHERSCAN_API_KEY`) and run:
    ```bash
+   npm run preflight:sepolia
    npx hardhat run scripts/deploy-sepolia.ts --network sepolia
    npm run export:abis
    npm run verify:sepolia
@@ -122,7 +126,8 @@ Open `http://localhost:3000` and click **Try Instant Founder Demo** — zero sig
 2. Open **Add Money** → pick **Duplicate Webhook Replay** → tap **Simulate UPI App Pay** → toggle **X-Ray** to watch HMAC verification, duplicate replay rejection, balanced `Σ DR = Σ CR` ledger diff, and sponsored settlement (`User Paid: ₹0.00`).
 3. Open **Invoices → Checkout** (`/pay/[slug]`) for the public Stripe-grade escrow checkout portal featuring live scoped SSE (`/api/public/invoices/:slug/events`), unauthenticated sandbox UPI simulation (`POST /api/public/invoices/:slug/simulate-pay`), and direct MetaMask / EIP-1193 Sepolia USDC funding (`POST /api/public/invoices/:slug/record-wallet-fund`), plus **Deliver / Dispute / Refund** escrow actions and printable receipts.
 4. Open **Withdraw** → select **Bank Payout Rejected → Auto-Refund Saga** → watch funds lock, fail cleanly, and **auto-refund** while `/ops` logs the event and **Proof of Solvency stays ≥ 100.00%**.
-5. Open **AI Agents** → run an allowed `$8` spend (succeeds gaslessly), then click **Test Over-Limit Attack ($50)** (blocked by session-key cap).
+5. Open **AI Agents** → run an allowed `$8` spend (succeeds gaslessly), then click **Test Over-Limit Attack ($50)** (blocked by session-key cap; `transfer`/`approve`/`transferFrom` all decoded on-chain).
+6. Open **Profile** (`/profile`) to manage `fullName` / saved payout `upiVpa` and inspect your counterfactual ERC-4337 smart account, or open **Ops** (`/ops`) to view `Live FX / Fallback FX` status and export formula-safe **Audit / Ledger CSV** reports (`GET /api/ops/export/audit.csv`, `/ledger.csv`).
 
 ---
 

@@ -406,8 +406,15 @@ export class AuthService {
         });
       }
 
+      await tx.opsException.deleteMany({
+        where: {
+          OR: [
+            ...(intentIds.length > 0 ? [{ intentId: { in: intentIds } }] : []),
+            { details: { path: ["workspaceId"], equals: workspaceId } },
+          ],
+        },
+      });
       if (intentIds.length > 0) {
-        await tx.opsException.deleteMany({ where: { intentId: { in: intentIds } } });
         await tx.outboxEvent.deleteMany({ where: { intentId: { in: intentIds } } });
         await tx.intentTimelineEvent.deleteMany({ where: { intentId: { in: intentIds } } });
       }

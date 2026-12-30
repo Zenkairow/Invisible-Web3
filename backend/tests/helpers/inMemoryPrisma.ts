@@ -250,6 +250,14 @@ export class InMemoryPrisma {
   journalLine = this.makeDelegate("JournalLine", {
     uniques: [["id"]],
     defaults: () => ({ createdAt: new Date() }),
+    include: (row, inc) => {
+      if (inc?.entry) {
+        row.entry = cloneRow(this.findIn("JournalEntry", (e) => e.id === row.entryId)) ?? null;
+      }
+      if (inc?.account) {
+        row.account = cloneRow(this.findIn("LedgerAccount", (a) => a.id === row.accountId)) ?? null;
+      }
+    },
   });
 
   paymentIntent = this.makeDelegate("PaymentIntent", {

@@ -6,6 +6,7 @@
     "compile": "hardhat compile",
     "test": "hardhat test",
     "export:abis": "ts-node scripts/export-abis.ts",
+    "preflight:sepolia": "ts-node scripts/preflight-sepolia.ts",
     "deploy:sepolia": "hardhat run scripts/deploy-sepolia.ts --network sepolia",
     "verify:sepolia": "hardhat run scripts/verify-sepolia.ts --network sepolia"
   },

@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardList,
+  Download,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -16,7 +17,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/layout/AppShell";
-import { apiFetch } from "@/lib/api";
+import { API_BASE, apiFetch, getAccessToken } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { formatUsdcFromAtomic, relativeTime, shortHash } from "@/lib/format";
 
@@ -38,7 +39,7 @@ function formatEthFromWei(wei?: string | number | bigint | null): string {
 }
 
 export default function OpsConsolePage() {
-  const { user, lastSseEvent, openXRay } = useAuth();
+  const { user, overview, lastSseEvent, openXRay } = useAuth();
   const [data, setData] = useState<any>(null);
   const [tab, setTab] = useState<OpsTab>("exceptions");
   const [webhooks, setWebhooks] = useState<any[] | null>(null);
@@ -46,6 +47,7 @@ export default function OpsConsolePage() {
   const [resolving, setResolving] = useState<any | null>(null);
   const [resolutionText, setResolutionText] = useState("");
   const [busyResolve, setBusyResolve] = useState(false);
+  const [downloadingCsv, setDownloadingCsv] = useState<"audit" | "ledger" | null>(null);
 
   const isOpsAdmin = user?.role === "OPS_ADMIN";
 
@@ -83,6 +85,44 @@ export default function OpsConsolePage() {
   const lowEthAlert = Boolean(data?.paymasterLowEthAlert ?? data?.paymaster?.lowEthAlert);
   const historyOrdered: any[] = [...(data?.solvencyHistory || [])].reverse();
   const displayedWebhooks: any[] = webhooks ?? data?.webhookReceipts ?? [];
+  const fxSource = overview?.fxMeta?.source;
+
+  const downloadCsv = async (kind: "audit" | "ledger") => {
+    if (downloadingCsv) return;
+    setDownloadingCsv(kind);
+    try {
+      const token = getAccessToken();
+      const headers = new Headers();
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+      const endpoint =
+        kind === "audit" ? "/api/ops/export/audit.csv" : "/api/ops/export/ledger.csv";
+      const res = await fetch(`${API_BASE}${endpoint}`, {
+        method: "GET",
+        headers,
+        credentials: "include",
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }));
+        throw new Error(err.error || `Export failed (HTTP ${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = kind === "audit" ? "audit-log.csv" : "ledger-journal.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast.success(
+        kind === "audit" ? "Exported audit-log.csv" : "Exported ledger-journal.csv"
+      );
+    } catch (err: any) {
+      toast.error(err.message || "Could not export CSV");
+    } finally {
+      setDownloadingCsv(null);
+    }
+  };
 
   const toggleBreaker = async (key: string, current: boolean) => {
     try {
@@ -128,11 +168,52 @@ export default function OpsConsolePage() {
               Paymaster economics, HMAC webhook delivery, and automated exception handling.
             </p>
           </div>
-          {!isOpsAdmin && (
-            <span className="rounded-full border border-line bg-elevated px-2.5 py-1 text-[10px] font-mono text-muted w-fit shrink-0">
-              Read-Only Demo View
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
+            <span
+              title={
+                overview?.fxMeta
+                  ? `1 USDC = ₹${Number(overview.fxRateInrPerUsdc).toFixed(2)} · 1 ETH = ₹${Number(
+                      overview.fxMeta.inrPerEth
+                    ).toLocaleString("en-IN")}`
+                  : "FX rate source"
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-mono ${
+                fxSource === "live"
+                  ? "border-accent/30 bg-accent-dim text-accent"
+                  : "border-line bg-elevated text-muted"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  fxSource === "live" ? "bg-accent" : "bg-muted"
+                }`}
+              />
+              {fxSource === "live" ? "Live FX" : "Fallback FX"}
             </span>
-          )}
+            <button
+              type="button"
+              disabled={downloadingCsv !== null}
+              onClick={() => downloadCsv("audit")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[11px] font-medium text-ink hover:border-accent/50 transition disabled:opacity-60"
+            >
+              <Download className="h-3.5 w-3.5 text-accent" />
+              {downloadingCsv === "audit" ? "Exporting…" : "Export Audit CSV"}
+            </button>
+            <button
+              type="button"
+              disabled={downloadingCsv !== null}
+              onClick={() => downloadCsv("ledger")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[11px] font-medium text-ink hover:border-accent/50 transition disabled:opacity-60"
+            >
+              <Download className="h-3.5 w-3.5 text-accent" />
+              {downloadingCsv === "ledger" ? "Exporting…" : "Export Ledger CSV"}
+            </button>
+            {!isOpsAdmin && (
+              <span className="rounded-full border border-line bg-elevated px-2.5 py-1 text-[10px] font-mono text-muted w-fit shrink-0">
+                Read-Only Demo View
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Paymaster low-ETH warning banner */}

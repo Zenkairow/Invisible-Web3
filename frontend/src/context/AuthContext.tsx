@@ -18,6 +18,11 @@ export interface UserProfile {
 export interface DashboardOverview {
   user: UserProfile;
   fxRateInrPerUsdc: number;
+  fxMeta?: {
+    source: "live" | "fallback";
+    updatedAt: string;
+    inrPerEth: number;
+  };
   balances: {
     availableUsdc: string;
     pendingUsdc: string;

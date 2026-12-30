@@ -27,6 +27,7 @@ contract InvisibleAccount is BaseAccount, TokenCallbackHandler, UUPSUpgradeable,
 
     uint256 public constant WINDOW_DURATION = 24 hours;
     bytes4 private constant ERC20_TRANSFER_SELECTOR = bytes4(keccak256("transfer(address,uint256)"));
+    bytes4 private constant ERC20_TRANSFER_FROM_SELECTOR = bytes4(keccak256("transferFrom(address,address,uint256)"));
     bytes4 private constant ERC20_APPROVE_SELECTOR = bytes4(keccak256("approve(address,uint256)"));
 
     struct SessionPolicy {
@@ -205,10 +206,22 @@ contract InvisibleAccount is BaseAccount, TokenCallbackHandler, UUPSUpgradeable,
             revert SessionSelectorNotAllowed(selector, policy.allowedSelector);
         }
 
-        // Critical security check: decode ERC-20 amount on USDC transfer/approve calls!
-        if (dest == usdcToken && (selector == ERC20_TRANSFER_SELECTOR || selector == ERC20_APPROVE_SELECTOR)) {
-            if (func.length >= 68) {
-                (, uint256 tokenAmount) = abi.decode(func[4:], (address, uint256));
+        // Critical security check: decode ERC-20 amount on USDC transfer/transferFrom/approve calls!
+        if (dest == usdcToken) {
+            uint256 tokenAmount;
+            bool hasTokenAmount = false;
+            if (
+                (selector == ERC20_TRANSFER_SELECTOR || selector == ERC20_APPROVE_SELECTOR) &&
+                func.length >= 68
+            ) {
+                (, tokenAmount) = abi.decode(func[4:], (address, uint256));
+                hasTokenAmount = true;
+            } else if (selector == ERC20_TRANSFER_FROM_SELECTOR && func.length >= 100) {
+                (, , tokenAmount) = abi.decode(func[4:], (address, address, uint256));
+                hasTokenAmount = true;
+            }
+
+            if (hasTokenAmount) {
                 if (tokenAmount > policy.maxPerTxUsdc) {
                     revert SessionPerTxLimitExceeded(tokenAmount, policy.maxPerTxUsdc);
                 }

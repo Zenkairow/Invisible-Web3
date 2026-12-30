@@ -456,7 +456,31 @@ export default function HomePage() {
             {modal === "add" && !pendingQr && (
               <form onSubmit={handleCreateOnRamp} className="space-y-4">
                 <div>
-                  <label className="text-xs text-muted block mb-1">Amount (INR)</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-xs text-muted">Amount (INR)</label>
+                    <span
+                      title={
+                        overview?.fxMeta?.updatedAt
+                          ? `Updated ${new Date(overview.fxMeta.updatedAt).toLocaleTimeString(
+                              "en-IN"
+                            )}`
+                          : undefined
+                      }
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-mono tabular-nums ${
+                        overview?.fxMeta?.source === "live"
+                          ? "border-accent/30 bg-accent-dim text-accent"
+                          : "border-line bg-elevated text-muted"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          overview?.fxMeta?.source === "live" ? "bg-accent" : "bg-muted"
+                        }`}
+                      />
+                      1 USDC = ₹{Number(overview?.fxRateInrPerUsdc || 85).toFixed(2)} ·{" "}
+                      {overview?.fxMeta?.source === "live" ? "Live" : "Fallback"}
+                    </span>
+                  </div>
                   <input
                     required
                     value={addAmountInr}
@@ -535,11 +559,36 @@ export default function HomePage() {
                   dangerouslySetInnerHTML={{ __html: pendingQr.qrSvg }}
                 />
 
-                <p className="text-xs text-muted">
-                  Rate locked at 1 USDC = ₹{Number(overview?.fxRateInrPerUsdc || 85).toFixed(2)}.
-                  Paying sends a real HMAC-SHA256 webhook that settles automatically in ~1–2
-                  seconds.
-                </p>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-center">
+                    <span
+                      title={
+                        overview?.fxMeta?.updatedAt
+                          ? `FX updated ${new Date(overview.fxMeta.updatedAt).toLocaleTimeString(
+                              "en-IN"
+                            )}`
+                          : undefined
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-mono tabular-nums ${
+                        overview?.fxMeta?.source === "live"
+                          ? "border-accent/30 bg-accent-dim text-accent"
+                          : "border-line bg-elevated text-muted"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          overview?.fxMeta?.source === "live" ? "bg-accent" : "bg-muted"
+                        }`}
+                      />
+                      1 USDC = ₹{Number(overview?.fxRateInrPerUsdc || 85).toFixed(2)} ·{" "}
+                      {overview?.fxMeta?.source === "live" ? "Live" : "Fallback"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted">
+                    Paying sends a real HMAC-SHA256 webhook that settles automatically in ~1–2
+                    seconds.
+                  </p>
+                </div>
 
                 {quoteSecsLeft === 0 ? (
                   <button

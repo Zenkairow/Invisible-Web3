@@ -128,3 +128,9 @@ export function explorerTxUrl(txHash?: string | null): string | null {
   const base = process.env.NEXT_PUBLIC_EXPLORER_URL || "https://sepolia.etherscan.io";
   return `${base}/tx/${txHash}`;
 }
+
+export function explorerAddressUrl(address?: string | null): string | null {
+  if (!address) return null;
+  const base = process.env.NEXT_PUBLIC_EXPLORER_URL || "https://sepolia.etherscan.io";
+  return `${base}/address/${address}`;
+}
