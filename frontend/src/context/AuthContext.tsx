@@ -48,6 +48,7 @@ interface AuthContextValue {
   openXRay: (intentId?: string | null) => void;
   refreshOverview: () => Promise<void>;
   launchSandbox: () => Promise<{ sampleInvoiceSlug?: string }>;
+  resetSandbox: () => Promise<{ sampleInvoiceSlug?: string }>;
   switchPersona: (targetUserId: string) => Promise<void>;
   setSession: (token: string, user: UserProfile) => void;
   logout: () => Promise<void>;
@@ -76,9 +77,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const data = await apiFetch<DashboardOverview>("/api/dashboard/overview");
       setOverview(data);
       setUser(data.user);
-      if (!xrayIntentId && data.intents?.length > 0) {
-        setXrayIntentId(data.intents[0].id);
-      }
+      setXrayIntentId((prev) => prev || data.intents?.[0]?.id || null);
     } catch {
       setAccessToken(null);
       setUser(null);
@@ -86,12 +85,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [xrayIntentId]);
+  }, []);
 
   useEffect(() => {
     refreshOverview();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshOverview]);
 
   // Single unified SSE stream (zero polling!)
   useEffect(() => {
@@ -142,6 +140,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return { sampleInvoiceSlug: res.sampleInvoiceSlug };
   }, [refreshOverview]);
 
+  const resetSandbox = useCallback(async () => {
+    const res = await apiFetch<any>("/api/auth/sandbox/reset", { method: "POST" });
+    setAccessToken(res.accessToken);
+    setUser(res.user);
+    setXrayIntentId(null);
+    setXrayOpen(false);
+    await refreshOverview();
+    return { sampleInvoiceSlug: res.sampleInvoiceSlug };
+  }, [refreshOverview]);
+
   const switchPersona = useCallback(
     async (targetUserId: string) => {
       const res = await apiFetch<any>("/api/auth/sandbox/switch", {
@@ -182,6 +190,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         openXRay,
         refreshOverview,
         launchSandbox,
+        resetSandbox,
         switchPersona,
         setSession,
         logout,

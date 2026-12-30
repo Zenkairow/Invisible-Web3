@@ -15,7 +15,7 @@ import {
 } from "../aa/BundlerClient";
 import { appendTimeline } from "../intents/IntentService";
 import { EventHub } from "../sse/EventHub";
-import { formatAtomic } from "../../utils/money";
+import { computeGasInrPaisa, formatAtomic } from "../../utils/money";
 
 const WORKER_ID = `worker_${process.pid}_${crypto.randomBytes(2).toString("hex")}`;
 
@@ -94,6 +94,9 @@ export class OutboxWorker {
           break;
         case "P2P_SETTLE":
           await this.handleP2PSettle(payload);
+          break;
+        case "AGENT_SPEND":
+          await this.handleAgentSpend(payload);
           break;
         case "SEND_EMAIL":
           await this.handleSendEmail(payload);
@@ -223,7 +226,7 @@ export class OutboxWorker {
           txHash: proof.txHash,
           blockNumber: proof.blockNumber,
           gasPaidWei: proof.gasPaidWei,
-          gasPaidInrPaisa: 340n,
+          gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, getEnv().DEFAULT_INR_PER_ETH),
           indexerLatencyMs: latencyMs,
         },
       });
@@ -284,7 +287,7 @@ export class OutboxWorker {
         txHash: proof.txHash,
         blockNumber: proof.blockNumber,
         gasPaidWei: proof.gasPaidWei,
-        gasPaidInrPaisa: 390n,
+        gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, env.DEFAULT_INR_PER_ETH),
       },
     });
 
@@ -415,7 +418,7 @@ export class OutboxWorker {
           txHash: proof.txHash,
           blockNumber: proof.blockNumber,
           gasPaidWei: proof.gasPaidWei,
-          gasPaidInrPaisa: 360n,
+          gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, getEnv().DEFAULT_INR_PER_ETH),
           indexerLatencyMs: 118,
         },
       }),
@@ -470,7 +473,7 @@ export class OutboxWorker {
         txHash: proof.txHash,
         blockNumber: proof.blockNumber,
         gasPaidWei: proof.gasPaidWei,
-        gasPaidInrPaisa: 310n,
+        gasPaidInrPaisa: computeGasInrPaisa(proof.gasPaidWei, env.DEFAULT_INR_PER_ETH),
         indexerLatencyMs: Date.now() - started,
       },
     });
@@ -488,6 +491,81 @@ export class OutboxWorker {
       userId: senderUserId,
       intentId,
       data: { status: "SETTLED", txHash: proof.txHash },
+    });
+  }
+
+  private async handleAgentSpend(payload: Record<string, any>): Promise<void> {
+    const intentId = String(payload.intentId);
+    const userId = String(payload.userId);
+    const agentId = String(payload.agentId);
+    const amountUsdc = BigInt(String(payload.amountUsdc));
+    const vendor = String(payload.vendor || "AI Vendor");
+    const env = getEnv();
+
+    const [user, agent] = await Promise.all([
+      prisma.user.findUniqueOrThrow({ where: { id: userId } }),
+      prisma.aIAgent.findUniqueOrThrow({ where: { id: agentId } }),
+    ]);
+
+    const sessionPrivateKey = decryptSecret(agent.sessionKeyEnc, env.SESSION_KEY_ENCRYPTION_KEY);
+    const vendorAddress = ethers.getAddress(
+      "0x" + ethers.id(`iw3_vendor:${vendor}`).slice(26)
+    );
+    const erc20Iface = new ethers.Interface(ERC20_ABI);
+    const callData = erc20Iface.encodeFunctionData("transfer", [vendorAddress, amountUsdc]);
+
+    const started = Date.now();
+    const proof = await executeSponsoredUserOp({
+      intentId,
+      sender: user.smartWalletAddress,
+      ownerAddress: user.walletOwnerAddress,
+      ownerPrivateKey: "",
+      sessionPrivateKey,
+      walletSalt: user.walletSalt,
+      target: agent.allowedTarget || env.USDC_ADDRESS || vendorAddress,
+      data: callData,
+    });
+    const gasPaidInrPaisa = computeGasInrPaisa(proof.gasPaidWei, env.DEFAULT_INR_PER_ETH);
+
+    await prisma.paymentIntent.update({
+      where: { id: intentId },
+      data: {
+        status: "SETTLED",
+        userOpHash: proof.userOpHash,
+        txHash: proof.txHash,
+        blockNumber: proof.blockNumber,
+        gasPaidWei: proof.gasPaidWei,
+        gasPaidInrPaisa,
+        indexerLatencyMs: Date.now() - started,
+      },
+    });
+
+    await appendTimeline(
+      intentId,
+      "AGENT_SETTLED",
+      "BUNDLER",
+      `Session key ${agent.sessionKeyAddress.slice(0, 8)}… passed on-chain cap & paid ${vendor} gaslessly`,
+      {
+        vendor,
+        amountUsdc: formatAtomic(amountUsdc, 6, 2),
+        sessionKey: agent.sessionKeyAddress,
+        userOpHash: proof.userOpHash,
+        txHash: proof.txHash,
+        simulated: proof.simulated,
+      },
+      userId
+    );
+    await EventHub.publish({
+      type: "intent.updated",
+      userId,
+      intentId,
+      data: { status: "SETTLED", txHash: proof.txHash, userOpHash: proof.userOpHash },
+    });
+    await EventHub.publish({
+      type: "ledger.updated",
+      userId,
+      intentId,
+      data: { reason: "AGENT_SPEND_SETTLED" },
     });
   }
 

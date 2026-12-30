@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -10,6 +10,7 @@ import {
   FileText,
   Home,
   LogOut,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Users,
@@ -30,7 +31,17 @@ const NAV_ITEMS = [
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, overview, loading, xrayOpen, setXrayOpen, switchPersona, logout } = useAuth();
+  const {
+    user,
+    overview,
+    loading,
+    xrayOpen,
+    setXrayOpen,
+    switchPersona,
+    resetSandbox,
+    logout,
+  } = useAuth();
+  const [resetting, setResetting] = useState(false);
 
   if (loading) {
     return (
@@ -65,6 +76,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       toast.success("Switched sandbox persona");
     } catch (e: any) {
       toast.error(e.message || "Could not switch persona");
+    }
+  };
+
+  const handleResetDemo = async () => {
+    if (resetting) return;
+    setResetting(true);
+    try {
+      await resetSandbox();
+      toast.success("Demo workspace reset to fresh seeded state");
+    } catch (e: any) {
+      toast.error(e.message || "Could not reset sandbox workspace");
+    } finally {
+      setResetting(false);
     }
   };
 
@@ -132,7 +156,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Top bar */}
         <header className="sticky top-0 z-30 h-14 border-b border-line bg-canvas/85 backdrop-blur-md px-4 md:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
-            <Link href="/home" className="md:hidden font-bold text-sm text-accent">
+            <Link href="/home" className="md:hidden font-bold text-sm text-accent shrink-0">
               IW3
             </Link>
             {user.isSandbox && overview?.personas && overview.personas.length > 1 && (
@@ -153,9 +177,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
             )}
             {user.isSandbox && (
-              <span className="hidden lg:inline-flex items-center gap-1 rounded-full bg-accent-dim border border-accent/25 px-2.5 py-0.5 text-[10px] font-medium text-accent">
-                <Sparkles className="h-3 w-3" /> Automated Sandbox Rail
-              </span>
+              <>
+                <span className="hidden lg:inline-flex items-center gap-1 rounded-full bg-accent-dim border border-accent/25 px-2.5 py-0.5 text-[10px] font-medium text-accent shrink-0">
+                  <Sparkles className="h-3 w-3" /> Automated Sandbox Rail
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetDemo}
+                  disabled={resetting}
+                  title="Reset isolated sandbox workspace back to fresh seeded state"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-muted hover:text-ink hover:border-accent/50 transition disabled:opacity-60 shrink-0"
+                >
+                  <RotateCcw className={`h-3 w-3 ${resetting ? "animate-spin text-accent" : ""}`} />
+                  <span className="hidden sm:inline">{resetting ? "Resetting…" : "Reset Demo"}</span>
+                </button>
+              </>
             )}
           </div>
 

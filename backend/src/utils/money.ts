@@ -9,6 +9,7 @@
 export const USDC_DECIMALS = 6;
 export const USDC_SCALE = 1_000_000n;
 export const INR_SCALE = 100n;
+export const WEI_PER_ETH = 1_000_000_000_000_000_000n;
 
 export function parseDecimalToAtomic(input: string | number, decimals: number): bigint {
   const raw = typeof input === "number" ? input.toFixed(decimals) : input.trim();
@@ -53,6 +54,22 @@ export function usdcAtomicToInrPaisa(usdcAtomic: bigint, fxRateInrPerUsdc: numbe
 
 export function computeFeeBps(amount: bigint, feeBps: number): bigint {
   return (amount * BigInt(feeBps)) / 10_000n;
+}
+
+/**
+ * Converts on-chain gas cost in wei to INR paisa using pure BigInt arithmetic.
+ * gasPaidInrPaisa = (gasPaidWei * 100 * round(inrPerEth * 10_000)) / (1e18 * 10_000)
+ */
+export function computeGasInrPaisa(gasPaidWei: bigint, inrPerEth: number): bigint {
+  if (gasPaidWei < 0n) {
+    throw new Error("Gas wei amount cannot be negative");
+  }
+  const rateScaled = BigInt(Math.round(inrPerEth * 10_000));
+  if (rateScaled <= 0n) {
+    throw new Error("INR per ETH rate must be positive");
+  }
+  if (gasPaidWei === 0n) return 0n;
+  return (gasPaidWei * INR_SCALE * rateScaled) / (WEI_PER_ETH * 10_000n);
 }
 
 /**

@@ -53,7 +53,12 @@ const envSchema = z.object({
   RAZORPAYX_WEBHOOK_SECRET: z.string().optional(),
 
   DEFAULT_INR_PER_USDC: z.coerce.number().positive().default(84.5),
+  DEFAULT_INR_PER_ETH: z.coerce.number().positive().default(250_000),
   PROTOCOL_FEE_BPS: z.coerce.number().int().min(0).max(500).default(100),
+
+  COOKIE_SAME_SITE: z
+    .enum(["lax", "none"])
+    .default(() => (process.env.NODE_ENV === "production" ? "none" : "lax")),
 
   EMAIL_MODE: z.enum(["resend", "smtp", "log"]).default("log"),
   RESEND_API_KEY: z.string().optional(),
@@ -124,6 +129,18 @@ export function getRpcUrls(): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
   return [env.SEPOLIA_RPC_URL, ...fallbacks];
+}
+
+export function getRefreshCookieOptions() {
+  const env = getEnv();
+  const sameSite = env.COOKIE_SAME_SITE;
+  return {
+    httpOnly: true,
+    sameSite,
+    secure: env.NODE_ENV === "production" || sameSite === "none",
+    path: "/api/auth",
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  };
 }
 
 export function hasOnChainConfig(): boolean {

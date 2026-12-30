@@ -43,7 +43,7 @@ async function main() {
   const Factory = await ethers.getContractFactory("InvisibleAccountFactory");
   const factory = await Factory.deploy(entryPointAddr, usdcAddr);
   await factory.waitForDeployment();
-  const factoryAddr = await factory.getAddress();
+  const factoryAddr = await ethers.resolveAddress(factory.target);
   console.log(`InvisibleAccountFactory deployed: ${factoryAddr}`);
 
   const Paymaster = await ethers.getContractFactory("SponsorPaymaster");
@@ -134,7 +134,7 @@ async function main() {
   if (process.env.ETHERSCAN_API_KEY && network.name === "sepolia") {
     console.log("Waiting 30s before Etherscan verification...");
     await new Promise((r) => setTimeout(r, 30_000));
-    const verifyTargets = [
+    const verifyTargets: Array<{ address: string; args: unknown[] }> = [
       { address: factoryAddr, args: [entryPointAddr, usdcAddr] },
       { address: paymasterAddr, args: [entryPointAddr, verifyingSigner, pauser] },
       { address: vaultAddr, args: [usdcAddr, deployer.address, settlementOperator, pauser, dailyOutflowLimit] },

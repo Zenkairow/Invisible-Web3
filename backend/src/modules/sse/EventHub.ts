@@ -14,12 +14,33 @@ export interface StreamEvent {
   timestamp: string;
 }
 
-interface SseClient {
+export interface SseClient {
   id: string;
   res: Response;
-  userId: string;
-  role: string;
+  userId?: string;
+  role?: string;
   workspaceId?: string | null;
+  publicSlug?: string;
+}
+
+/**
+ * Pure event routing guard ensuring public invoice checkout subscribers
+ * NEVER receive private user, workspace, ledger, or ops events.
+ */
+export function canClientReceiveEvent(
+  client: Pick<SseClient, "userId" | "role" | "workspaceId" | "publicSlug">,
+  event: Pick<StreamEvent, "type" | "userId" | "workspaceId" | "publicSlug">
+): boolean {
+  if (client.publicSlug) {
+    return event.type === "invoice.updated" && event.publicSlug === client.publicSlug;
+  }
+  if (!client.userId) return false;
+  return (
+    !event.userId ||
+    client.userId === event.userId ||
+    client.role === "OPS_ADMIN" ||
+    Boolean(event.workspaceId && client.workspaceId === event.workspaceId)
+  );
 }
 
 const PG_CHANNEL = "iw3_events";
@@ -105,12 +126,7 @@ class EventHubImpl {
   private dispatchLocal(event: StreamEvent): void {
     const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
     for (const client of this.clients.values()) {
-      const allowed =
-        !event.userId ||
-        client.userId === event.userId ||
-        client.role === "OPS_ADMIN" ||
-        (event.workspaceId && client.workspaceId === event.workspaceId);
-      if (!allowed) continue;
+      if (!canClientReceiveEvent(client, event)) continue;
       try {
         client.res.write(payload);
       } catch {

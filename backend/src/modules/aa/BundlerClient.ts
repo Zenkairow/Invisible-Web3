@@ -472,6 +472,41 @@ export async function executeEscrowRelease(
   };
 }
 
+export async function executeEscrowRefund(
+  chainInvoiceId: string,
+  refundRecipient: string
+): Promise<ExecutionProof> {
+  const env = getEnv();
+  if (!hasOnChainConfig() || !env.SETTLEMENT_OPERATOR_PRIVATE_KEY) {
+    return {
+      simulated: true,
+      txHash: deterministicMockHash(`escrow_refund_${chainInvoiceId}`),
+      blockNumber: BigInt(7_250_000 + Math.floor(Math.random() * 1000)),
+      gasPaidWei: ethers.parseEther("0.00013"),
+      paymasterUsed: false,
+    };
+  }
+  const provider = getSingleJsonRpcProvider();
+  const operator = new ethers.Wallet(env.SETTLEMENT_OPERATOR_PRIVATE_KEY, provider);
+  const escrow = new ethers.Contract(env.INVOICE_ESCROW_ADDRESS, INVOICE_ESCROW_ABI, operator);
+  const tx = await withRelayerNonce(operator, (nonce) =>
+    escrow.refundInvoice(chainInvoiceId, { nonce })
+  );
+  const receipt = await tx.wait(1);
+  // Pull-safe refund claim when the refund recipient is an address (not skipping vault/wallet claim)
+  const claimTx = await withRelayerNonce(operator, (nonce) =>
+    escrow.claimFor(refundRecipient, { nonce })
+  );
+  await claimTx.wait(1);
+  return {
+    simulated: false,
+    txHash: receipt.hash,
+    blockNumber: BigInt(receipt.blockNumber),
+    gasPaidWei: BigInt(receipt.gasUsed) * BigInt(receipt.gasPrice ?? 0n),
+    paymasterUsed: false,
+  };
+}
+
 export async function readOnChainSolvencyMetrics(): Promise<{
   vaultBalanceUsdc: bigint;
   escrowBalanceUsdc: bigint;

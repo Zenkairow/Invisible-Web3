@@ -6,7 +6,8 @@
 [![Solidity](https://img.shields.io/badge/Solidity-0.8.24%20(Cancun)-363636?style=flat-square&logo=solidity)](smart-contracts/)
 [![ERC-4337](https://img.shields.io/badge/ERC--4337-EntryPoint%20v0.7-10B981?style=flat-square)](smart-contracts/contracts/aa/)
 [![PostgreSQL](https://img.shields.io/badge/Ledger-PostgreSQL%20Double--Entry-336791?style=flat-square&logo=postgresql)](backend/prisma/schema.prisma)
-[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2014-000000?style=flat-square&logo=next.js)](frontend/)
+[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2014.2.35-000000?style=flat-square&logo=next.js)](frontend/)
+[![Tests](https://img.shields.io/badge/Tests-31%20Hardhat%20%7C%2055%20Vitest-10B981?style=flat-square)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 
 ---
@@ -35,7 +36,7 @@ flowchart LR
     W["Async Outbox Worker\n(SKIP LOCKED · Sagas)"] --> DB
     W --> AA["Bundler / EntryPoint v0.7\nSponsorPaymaster\nInvisibleAccount"]
     AA --> Core["SettlementVault\nInvoiceEscrow\nCredentialRegistry"]
-    Core --> Reconciler["Solvency Reconciler\n(Reserve Ratio >= 100%)"]
+    Core --> Reconciler["ChainEventIndexer &\nSolvencyReconciler"]
     Reconciler --> DB
 ```
 
@@ -44,9 +45,9 @@ flowchart LR
 ## Monorepo Layout
 
 ```
-├── smart-contracts/   # Solidity 0.8.24, OpenZeppelin v5, ERC-4337 v0.7, Hardhat tests & Sepolia deploy
-├── backend/           # Express + TS API, Prisma/Postgres ledger, HMAC rails, OutboxWorker, SolvencyReconciler
-├── frontend/          # Next.js 14 App Router fintech UI + X-Ray telemetry drawer
+├── smart-contracts/   # Solidity 0.8.24, OpenZeppelin v5, ERC-4337 v0.7, 31 Hardhat tests, ABI export & Sepolia scripts
+├── backend/           # Express + TS API, Prisma/Postgres ledger, ChainEventIndexer, OutboxWorker, 55 Vitest tests
+├── frontend/          # Next.js 14.2.35 App Router fintech UI + X-Ray drawer + EIP-1193 Sepolia wallet checkout
 ├── docs/              # Technical dossier, chronological project log & roadmap
 ├── docker-compose.yml # Local PostgreSQL 16 + optional full-stack containers
 └── .github/workflows/ # CI (Hardhat + Vitest + Next.js strict build + secret-leak guard)
@@ -56,17 +57,20 @@ flowchart LR
 
 ## Quick Start (Local Development)
 
+Local workspace path: `C:\Users\ayush\OneDrive\Desktop\Invisible-Web3`
+
 ### 1. Start PostgreSQL
 ```bash
 docker compose up -d postgres
 ```
 
-### 2. Smart Contracts (Compile & Test)
+### 2. Smart Contracts (Compile, Test & Export ABIs)
 ```bash
 cd smart-contracts
 npm install
 npx hardhat compile
-npx hardhat test
+npx hardhat test        # 31/31 passing (core + adversarial)
+npm run export:abis     # writes public ABIs to backend & frontend
 ```
 
 ### 3. Backend (API + Embedded Settlement Worker)
@@ -77,6 +81,7 @@ cp .env.example .env
 npm install
 npx prisma db push
 npm run db:seed
+npm test                # 55/55 passing (offline in-memory harness)
 npm run dev
 ```
 
@@ -98,13 +103,15 @@ Open `http://localhost:3000` and click **Try Instant Founder Demo** — zero sig
    cd smart-contracts
    npx hardhat run scripts/generate-keys.ts
    ```
-2. **Deploy & verify v2 contracts on Ethereum Sepolia:**
+2. **Deploy, export ABIs & verify v2 contracts on Ethereum Sepolia:**
    Configure `smart-contracts/.env` (with `DEPLOYER_PRIVATE_KEY`, role addresses, `SEPOLIA_RPC_URL`, `ETHERSCAN_API_KEY`) and run:
    ```bash
    npx hardhat run scripts/deploy-sepolia.ts --network sepolia
+   npm run export:abis
+   npm run verify:sepolia
    ```
-   Deployment manifest writes to `smart-contracts/deployments/sepolia.json`.
-3. **Deploy Backend to Railway:** Point a Railway service at `backend/` (uses `backend/Dockerfile` + `backend/railway.toml`), attach Railway PostgreSQL, and paste env vars from `backend/.env.example` + deployed Sepolia addresses.
+   Deployment manifest writes to `smart-contracts/deployments/sepolia.json`, and `export:abis` syncs public ABIs + addresses to `backend/src/modules/aa/generated-abis.json` and `frontend/src/lib/contracts.json`.
+3. **Deploy Backend to Railway:** Point a Railway service at `backend/` (uses `backend/Dockerfile` + `backend/railway.toml`), attach Railway PostgreSQL, and paste env vars from `backend/.env.example` + deployed Sepolia addresses. For cross-origin Vercel ↔ Railway refresh cookies, keep `COOKIE_SAME_SITE=none` (production default, paired with `secure: true`) and configure `DEFAULT_INR_PER_ETH` (default `250000`) for live gas-to-INR conversion (`computeGasInrPaisa`).
 4. **Deploy Frontend to Vercel:** Point Vercel at `frontend/` and set `NEXT_PUBLIC_API_URL` to your Railway HTTPS origin.
 
 ---
@@ -113,7 +120,7 @@ Open `http://localhost:3000` and click **Try Instant Founder Demo** — zero sig
 
 1. Click **Try Instant Founder Demo** on `/` → provisions an isolated sandbox workspace with sample INR/USDC history, an open client invoice, an active AI Agent session key, and an ERC-5192 badge.
 2. Open **Add Money** → pick **Duplicate Webhook Replay** → tap **Simulate UPI App Pay** → toggle **X-Ray** to watch HMAC verification, duplicate replay rejection, balanced `Σ DR = Σ CR` ledger diff, and sponsored settlement (`User Paid: ₹0.00`).
-3. Open **Invoices → Checkout** (`/pay/[slug]`) to experience the public Stripe-grade escrow checkout portal.
+3. Open **Invoices → Checkout** (`/pay/[slug]`) for the public Stripe-grade escrow checkout portal featuring live scoped SSE (`/api/public/invoices/:slug/events`), unauthenticated sandbox UPI simulation (`POST /api/public/invoices/:slug/simulate-pay`), and direct MetaMask / EIP-1193 Sepolia USDC funding (`POST /api/public/invoices/:slug/record-wallet-fund`), plus **Deliver / Dispute / Refund** escrow actions and printable receipts.
 4. Open **Withdraw** → select **Bank Payout Rejected → Auto-Refund Saga** → watch funds lock, fail cleanly, and **auto-refund** while `/ops` logs the event and **Proof of Solvency stays ≥ 100.00%**.
 5. Open **AI Agents** → run an allowed `$8` spend (succeeds gaslessly), then click **Test Over-Limit Attack ($50)** (blocked by session-key cap).
 

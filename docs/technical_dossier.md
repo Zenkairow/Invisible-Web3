@@ -1,6 +1,7 @@
 # Technical Dossier — Invisible Web3 v2 (Programmable Payments OS)
 
-> **Architecture State:** v2 Redesign Complete on branch `feat/v2-redesign` (Ready for Sepolia deployment + Vercel/Railway launch)  
+> **Architecture State:** v2 Redesign Complete on branch `feat/v2-redesign` (31/31 Hardhat · 55/55 Vitest · Next.js 14.2.35; Ready for Sepolia deployment + Vercel/Railway launch)  
+> **Local Workspace Path:** `C:\Users\ayush\OneDrive\Desktop\Invisible-Web3`  
 > **Target Network:** Ethereum Sepolia (`chainId: 11155111`, EntryPoint v0.7: `0x0000000071727De22E5E9d8BAf0edAc6f37da032`)  
 > **Stablecoin Mode:** `USDC_MODE=test` (`TestUSDC.sol`, 6 dec, initial vault seed only) or `USDC_MODE=circle` (official Circle Sepolia USDC `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`)
 
@@ -43,6 +44,8 @@ PaymentIntent (Idempotency-Key)
 6. **`TestUSDC.sol`**:
    - Clean 6-decimal ERC-20 + ERC-2612 `permit` for frictionless Sepolia demos (`FAUCET_MAX_AMOUNT = 1,000 tUSDC`, 1h cooldown).
 
+**Contract Verification & ABI Export:** **31/31 Hardhat tests passing** (7 core + 24 adversarial). `npm run export:abis` (`scripts/export-abis.ts`) outputs strictly public ABIs and deployment addresses (zero bytecode/keys) to `backend/src/modules/aa/generated-abis.json` and `frontend/src/lib/contracts.json`; `npm run verify:sepolia` (`scripts/verify-sepolia.ts`) verifies all deployed contracts on Etherscan from `deployments/sepolia.json`.
+
 ## Layer 2: Database & Immutable Double-Entry Ledger (`backend/prisma/schema.prisma`)
 
 - PostgreSQL 16 canonical schema.
@@ -54,12 +57,12 @@ PaymentIntent (Idempotency-Key)
 
 - **`FiatRailProvider`**: Swappable port implemented by `SandboxRailProvider` (generates valid `upi://pay` QR SVG and fires real HMAC-SHA256-signed HTTP POST webhooks via `OutboxWorker`, with chaos modes `NORMAL`, `SLOW`, `DUPLICATE_WEBHOOK`, `NAME_MISMATCH`, `PAYOUT_FAIL`) and `RazorpayXProvider` (production adapter verifying `x-razorpay-signature`).
 - **`WebhookReceipt`**: `UNIQUE(provider, externalEventId)` prevents double-crediting on webhook replays.
-- **`OutboxWorker` & `SolvencyReconciler`**: Claim rows safely via `FOR UPDATE SKIP LOCKED`, exponential backoff -> `DEAD_LETTER` -> `OpsException`, plus continuous on-chain Reserve Ratio verification (`vault + escrow >= user liabilities`).
-- **`AuthService`**: Argon2id password hashing, SHA-256 peppered OTPs (max 5 attempts), 15m JWT access tokens + rotating `HttpOnly` refresh cookies, plus isolated ephemeral **One-Click Founder Sandbox** workspaces.
-- **`EventHub`**: Postgres `LISTEN/NOTIFY` broadcasting real-time SSE events across API and Worker replicas.
+- **`OutboxWorker`, `ChainEventIndexer` & `SolvencyReconciler`**: Claim rows safely via `FOR UPDATE SKIP LOCKED` (including queued `AGENT_SPEND` UserOps and dynamic `computeGasInrPaisa(gasPaidWei, inrPerEth)` powered by `DEFAULT_INR_PER_ETH`), exponential backoff -> `DEAD_LETTER` -> `OpsException`. `ChainEventIndexer` scans 9 Sepolia contract events in 500-block chunks with 2-block reorg confirmation lag (skipping cleanly when unconfigured) and flags mismatches as `ONCHAIN_DRIFT`, alongside continuous on-chain Reserve Ratio verification (`vault + escrow >= user liabilities`, `paymasterLowEthAlert < 0.05 ETH`).
+- **`AuthService`**: Argon2id password hashing, SHA-256 peppered OTPs (max 5 attempts), 15m JWT access tokens + rotating `HttpOnly` refresh cookies (`COOKIE_SAME_SITE=none` + `secure: true` in production for Vercel <-> Railway cross-origin auth), plus isolated ephemeral **One-Click Founder Sandbox** workspaces (with `POST /api/auth/sandbox/reset` and HTTP `403` cross-workspace switch guard).
+- **`EventHub` & Public Escrow Checkout APIs**: Postgres `LISTEN/NOTIFY` broadcasting real-time SSE events across API and Worker replicas, including strictly scoped unauthenticated `GET /api/public/invoices/:slug/events` SSE (`invoice.updated` only), `POST /api/public/invoices/:slug/simulate-pay` (rate-limited sandbox client pay trigger), and `POST /api/public/invoices/:slug/record-wallet-fund` (direct EIP-1193 Sepolia wallet funding). Verified by **55/55 backend Vitest tests** across 6 files (offline in-memory Prisma harness).
 
 ## Layer 4: Frontend Dual-Lens Fintech UI (`frontend/src/`)
 
-- Next.js 14 App Router with strict TypeScript & ESLint enforcement (`ignoreDuringBuilds: false`, `ignoreBuildErrors: false`).
-- Clean obsidian fintech UI (`/`, `/auth`, `/home`, `/invoices`, `/pay/[slug]`, `/agents`, `/credentials`, `/verify/[tokenId]`, `/ops`) hiding Web3 jargon by default.
+- Next.js `14.2.35` App Router with strict TypeScript & ESLint enforcement (`ignoreDuringBuilds: false`, `ignoreBuildErrors: false`).
+- Clean obsidian fintech UI (`/`, `/auth`, `/home`, `/invoices`, `/pay/[slug]`, `/agents`, `/credentials`, `/verify/[tokenId]`, `/ops`) hiding Web3 jargon by default — featuring inline 4-step `SettlementTracker`, live FX countdown, printable `ReceiptModal` (`GET /api/intents/:id/receipt`), AI agent creation & attack history, invoice `deliver`/`dispute`/`refund` flows, tabbed `/pay/[slug]` public SSE + MetaMask EIP-1193 Sepolia USDC checkout (`src/lib/wallet.ts`), 3 ERC-5192 catalog badges, 1-click Reset Demo, and `/ops` exception resolution, Webhook Receipts inspector (`GET /api/ops/webhooks`), and Solvency Trend Bar.
 - Persistent **`XRayDrawer`** inspecting live Pipeline Waterfall, Balanced Double-Entry Journal Diff, HMAC Webhook Receipts, and ERC-4337 `UserOperation` + Sepolia Etherscan proof (`User Paid: ₹0.00`).

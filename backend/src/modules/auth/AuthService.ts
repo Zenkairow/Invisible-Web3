@@ -6,8 +6,8 @@ import { prisma } from "../../db/prisma";
 import { getEnv } from "../../config/env";
 import { encryptSecret, hashOtp, safeEqualHex, sha256Hex } from "../../utils/crypto";
 import { computeSmartWalletAddress, signCredentialMintPermit } from "../aa/BundlerClient";
-import { LedgerService, SYSTEM_ACCOUNTS, userAccountCode } from "../ledger/LedgerService";
-import { computeFeeBps, parseDecimalToAtomic } from "../../utils/money";
+import { LedgerService, SYSTEM_ACCOUNTS, signedDelta, userAccountCode } from "../ledger/LedgerService";
+import { computeFeeBps, computeGasInrPaisa, parseDecimalToAtomic } from "../../utils/money";
 import { logger } from "../../utils/logger";
 
 const ACCESS_TTL = "15m";
@@ -295,7 +295,146 @@ export class AuthService {
       throw new Error("Sandbox demo mode is disabled.");
     }
     const workspaceId = `ws_${crypto.randomBytes(5).toString("hex")}`;
+    return this.seedSandboxWorkspace(workspaceId, meta);
+  }
+
+  /**
+   * Cleanly resets the caller's own isolated sandbox workspace back to fresh seeded state
+   * without affecting any other workspace or live user accounts.
+   */
+  static async resetSandboxWorkspace(
+    workspaceId: string,
+    callerUserId: string,
+    meta?: { userAgent?: string; ipAddress?: string }
+  ) {
+    if (!getEnv().SANDBOX_DEMO_ENABLED) {
+      throw new Error("Sandbox demo mode is disabled.");
+    }
+    const existingUsers = await prisma.user.findMany({
+      where: { sandboxWorkspaceId: workspaceId },
+      select: { id: true, isSandbox: true },
+    });
+    if (
+      existingUsers.length === 0 ||
+      !existingUsers.some((u) => u.id === callerUserId) ||
+      existingUsers.some((u) => !u.isSandbox)
+    ) {
+      throw Object.assign(new Error("Unauthorized sandbox workspace reset"), {
+        statusCode: 403,
+      });
+    }
+
+    const userIds = existingUsers.map((u) => u.id);
+
+    await prisma.$transaction(async (tx) => {
+      const [intents, invoices, wsAccounts] = await Promise.all([
+        tx.paymentIntent.findMany({
+          where: { userId: { in: userIds } },
+          select: { id: true },
+        }),
+        tx.invoice.findMany({
+          where: { payeeUserId: { in: userIds } },
+          select: { id: true },
+        }),
+        tx.ledgerAccount.findMany({
+          where: { ownerUserId: { in: userIds } },
+          select: { id: true },
+        }),
+      ]);
+
+      const intentIds = intents.map((i) => i.id);
+      const invoiceIds = invoices.map((i) => i.id);
+      const wsAccountIds = wsAccounts.map((a) => a.id);
+
+      const entryIdSet = new Set<string>();
+      if (intentIds.length > 0) {
+        const byIntent = await tx.journalEntry.findMany({
+          where: { intentId: { in: intentIds } },
+          select: { id: true },
+        });
+        for (const e of byIntent) entryIdSet.add(e.id);
+      }
+      if (wsAccountIds.length > 0) {
+        const lines = await tx.journalLine.findMany({
+          where: { accountId: { in: wsAccountIds } },
+          select: { entryId: true },
+        });
+        for (const l of lines) entryIdSet.add(l.entryId);
+      }
+      if (invoiceIds.length > 0) {
+        const invoiceKeys = invoiceIds.flatMap((id) => [
+          `invoice_release_${id}`,
+          `invoice_refund_${id}`,
+          `invoice_wallet_fund_${id}`,
+        ]);
+        const byInv = await tx.journalEntry.findMany({
+          where: { idempotencyKey: { in: invoiceKeys } },
+          select: { id: true },
+        });
+        for (const e of byInv) entryIdSet.add(e.id);
+      }
+
+      const entryIds = Array.from(entryIdSet);
+      const touchedSystemAccountIds = new Set<string>();
+      if (entryIds.length > 0) {
+        const allLines = await tx.journalLine.findMany({
+          where: { entryId: { in: entryIds } },
+          select: { accountId: true },
+        });
+        const wsSet = new Set(wsAccountIds);
+        for (const l of allLines) {
+          if (!wsSet.has(l.accountId)) touchedSystemAccountIds.add(l.accountId);
+        }
+        await tx.journalEntry.deleteMany({ where: { id: { in: entryIds } } });
+      }
+
+      // Recompute cachedBalance on any shared system:* accounts affected by deleting workspace journals
+      for (const sysAccountId of touchedSystemAccountIds) {
+        const acc = await tx.ledgerAccount.findUnique({ where: { id: sysAccountId } });
+        if (!acc) continue;
+        const remainingLines = await tx.journalLine.findMany({
+          where: { accountId: sysAccountId },
+          select: { direction: true, amount: true },
+        });
+        let recomputed = 0n;
+        for (const line of remainingLines) {
+          recomputed += signedDelta(acc.accountType, line.direction, line.amount);
+        }
+        await tx.ledgerAccount.update({
+          where: { id: sysAccountId },
+          data: { cachedBalance: recomputed, version: { increment: 1 } },
+        });
+      }
+
+      if (intentIds.length > 0) {
+        await tx.opsException.deleteMany({ where: { intentId: { in: intentIds } } });
+        await tx.outboxEvent.deleteMany({ where: { intentId: { in: intentIds } } });
+        await tx.intentTimelineEvent.deleteMany({ where: { intentId: { in: intentIds } } });
+      }
+      await tx.paymentIntent.deleteMany({ where: { userId: { in: userIds } } });
+      await tx.invoice.deleteMany({ where: { payeeUserId: { in: userIds } } });
+      await tx.aIAgent.deleteMany({ where: { userId: { in: userIds } } });
+      await tx.credential.deleteMany({ where: { userId: { in: userIds } } });
+      if (wsAccountIds.length > 0) {
+        await tx.ledgerAccount.deleteMany({ where: { id: { in: wsAccountIds } } });
+      }
+      await tx.auditLog.updateMany({
+        where: { actorId: { in: userIds } },
+        data: { actorId: null },
+      });
+      await tx.refreshSession.deleteMany({ where: { userId: { in: userIds } } });
+      await tx.user.deleteMany({ where: { id: { in: userIds } } });
+    });
+
+    return this.seedSandboxWorkspace(workspaceId, meta);
+  }
+
+  private static async seedSandboxWorkspace(
+    workspaceId: string,
+    meta?: { userAgent?: string; ipAddress?: string }
+  ) {
     const suffix = crypto.randomBytes(3).toString("hex");
+    const seedNonce = crypto.randomBytes(3).toString("hex");
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
     const fxRate = getEnv().DEFAULT_INR_PER_USDC;
 
@@ -327,7 +466,7 @@ export class AuthService {
 
     await prisma.$transaction(async (tx) => {
       await LedgerService.postJournal(tx, {
-        idempotencyKey: `sbx_seed_aarav_${workspaceId}`,
+        idempotencyKey: `sbx_seed_aarav_${workspaceId}_${seedNonce}`,
         entryType: "SANDBOX_OPENING_BALANCE",
         description: "Opening settled UPI deposit for Founder Demo",
         lines: [
@@ -351,7 +490,7 @@ export class AuthService {
       });
 
       await LedgerService.postJournal(tx, {
-        idempotencyKey: `sbx_seed_elena_${workspaceId}`,
+        idempotencyKey: `sbx_seed_elena_${workspaceId}_${seedNonce}`,
         entryType: "SANDBOX_OPENING_BALANCE",
         description: "Opening corporate treasury balance for Global Client persona",
         lines: [
@@ -376,9 +515,10 @@ export class AuthService {
     });
 
     // Seed 1 settled historical PaymentIntent with full X-Ray timeline
+    const seedGasWei = ethers.parseEther("0.00017");
     const sampleIntent = await prisma.paymentIntent.create({
       data: {
-        idempotencyKey: `sbx_hist_${workspaceId}`,
+        idempotencyKey: `sbx_hist_${workspaceId}_${seedNonce}`,
         userId: aarav.id,
         kind: "ONRAMP",
         status: "SETTLED",
@@ -389,11 +529,11 @@ export class AuthService {
         providerName: "sandbox",
         providerRef: `sbx_col_seed_${suffix}`,
         utrRef: `UTR${Date.now().toString().slice(-9)}`,
-        userOpHash: ethers.id(`seed_uop_${workspaceId}`),
-        txHash: ethers.id(`seed_tx_${workspaceId}`),
+        userOpHash: ethers.id(`seed_uop_${workspaceId}_${seedNonce}`),
+        txHash: ethers.id(`seed_tx_${workspaceId}_${seedNonce}`),
         blockNumber: 7251042n,
-        gasPaidWei: ethers.parseEther("0.00017"),
-        gasPaidInrPaisa: 380n,
+        gasPaidWei: seedGasWei,
+        gasPaidInrPaisa: computeGasInrPaisa(seedGasWei, getEnv().DEFAULT_INR_PER_ETH),
         indexerLatencyMs: 142,
       },
     });
@@ -513,7 +653,9 @@ export class AuthService {
   ) {
     const target = await prisma.user.findUnique({ where: { id: targetUserId } });
     if (!target || !target.isSandbox || target.sandboxWorkspaceId !== currentWorkspaceId) {
-      throw new Error("Unauthorized sandbox persona switch");
+      throw Object.assign(new Error("Unauthorized sandbox persona switch"), {
+        statusCode: 403,
+      });
     }
     const tokens = await this.createSession(target, meta);
     return { user: sanitizeUser(target), tokens };

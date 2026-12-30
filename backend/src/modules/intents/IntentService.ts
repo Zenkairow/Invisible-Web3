@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { ethers } from "ethers";
 import { prisma } from "../../db/prisma";
-import { getEnv } from "../../config/env";
+import { getEnv, hasOnChainConfig } from "../../config/env";
 import {
   LedgerService,
   SYSTEM_ACCOUNTS,
@@ -17,8 +17,12 @@ import {
   jsonSafe,
   usdcAtomicToInrPaisa,
 } from "../../utils/money";
-import { signCredentialMintPermit } from "../aa/BundlerClient";
-import { decryptSecret } from "../../utils/crypto";
+import {
+  executeEscrowRefund,
+  signCredentialMintPermit,
+} from "../aa/BundlerClient";
+import { INVOICE_ESCROW_ABI } from "../aa/abis";
+import { getSepoliaProvider } from "../../utils/provider";
 
 export const CIRCUIT_BREAKER_KEY = "circuit_breakers";
 
@@ -790,6 +794,19 @@ export class IntentService {
     vendor: string;
     idempotencyKey: string;
   }) {
+    const existing = await prisma.paymentIntent.findUnique({
+      where: { idempotencyKey: params.idempotencyKey },
+    });
+    if (existing) {
+      return {
+        blocked: existing.status === "FAILED",
+        duplicate: true,
+        queued: existing.status === "ONCHAIN_PENDING",
+        intent: jsonSafe(existing),
+        reason: existing.failureReason ?? undefined,
+      };
+    }
+
     const agent = await prisma.aIAgent.findUnique({ where: { id: params.agentId } });
     if (!agent || agent.userId !== params.userId) {
       throw Object.assign(new Error("AI Agent not found"), { statusCode: 404 });
@@ -829,7 +846,13 @@ export class IntentService {
         },
         params.userId
       );
-      return { blocked: true, intent: jsonSafe(blocked), reason: blocked.failureReason };
+      await EventHub.publish({
+        type: "intent.updated",
+        userId: params.userId,
+        intentId: blocked.id,
+        data: { status: "FAILED", blocked: true, agentId: agent.id },
+      });
+      return { blocked: true, duplicate: false, intent: jsonSafe(blocked), reason: blocked.failureReason };
     }
 
     // Reset rolling 24h window if expired
@@ -860,10 +883,16 @@ export class IntentService {
         },
         params.userId
       );
-      return { blocked: true, intent: jsonSafe(blocked), reason: blocked.failureReason };
+      await EventHub.publish({
+        type: "intent.updated",
+        userId: params.userId,
+        intentId: blocked.id,
+        data: { status: "FAILED", blocked: true, agentId: agent.id },
+      });
+      return { blocked: true, duplicate: false, intent: jsonSafe(blocked), reason: blocked.failureReason };
     }
 
-    // Execute allowed spend inside double-entry ledger + update window atomically
+    // Reserve balance, update rolling 24h cap, and enqueue AGENT_SPEND for OutboxWorker execution
     const intent = await prisma.$transaction(async (tx) => {
       await LedgerService.postJournal(tx, {
         idempotencyKey: `agent_spend_${params.idempotencyKey}`,
@@ -902,25 +931,31 @@ export class IntentService {
         },
       });
 
-      // Decrypt briefly only inside worker/executor if real chain dispatch runs
-      void decryptSecret(agent.sessionKeyEnc, getEnv().SESSION_KEY_ENCRYPTION_KEY);
-
       const created = await tx.paymentIntent.create({
         data: {
           id: intentId,
           idempotencyKey: params.idempotencyKey,
           userId: params.userId,
           kind: "AGENT_SPEND",
-          status: "SETTLED",
+          status: "ONCHAIN_PENDING",
           cryptoAmountUsdc: params.amountUsdc,
           agentId: agent.id,
-          userOpHash: ethers.id(`agent_uop_${intentId}`),
-          txHash: ethers.id(`agent_tx_${intentId}`),
-          blockNumber: 7251200n,
-          gasPaidWei: ethers.parseEther("0.00016"),
-          gasPaidInrPaisa: 340n,
-          indexerLatencyMs: 95,
           metadata: { vendor: params.vendor, sessionKey: agent.sessionKeyAddress },
+        },
+      });
+
+      await tx.outboxEvent.create({
+        data: {
+          eventType: "AGENT_SPEND",
+          intentId: created.id,
+          dedupeKey: `agent_spend_${created.id}`,
+          payload: {
+            intentId: created.id,
+            userId: params.userId,
+            agentId: agent.id,
+            amountUsdc: params.amountUsdc.toString(),
+            vendor: params.vendor,
+          },
         },
       });
       return created;
@@ -928,20 +963,369 @@ export class IntentService {
 
     await appendTimeline(
       intent.id,
-      "AGENT_SETTLED",
-      "BUNDLER",
-      `Session key ${agent.sessionKeyAddress.slice(0, 8)}… passed on-chain cap & paid ${params.vendor} gaslessly`,
+      "JOURNAL_POSTED",
+      "POLICY_ENGINE",
+      `Session key ${agent.sessionKeyAddress.slice(0, 8)}… passed caps; queued gasless UserOp for ${params.vendor}`,
       {
         vendor: params.vendor,
         amountUsdc: formatAtomic(params.amountUsdc, 6, 2),
         sessionKey: agent.sessionKeyAddress,
-        userOpHash: intent.userOpHash,
-        txHash: intent.txHash,
+        queuedToOutbox: true,
       },
       params.userId
     );
+    await EventHub.publish({
+      type: "intent.updated",
+      userId: params.userId,
+      intentId: intent.id,
+      data: { status: "ONCHAIN_PENDING", agentId: agent.id },
+    });
+    await EventHub.publish({
+      type: "ledger.updated",
+      userId: params.userId,
+      intentId: intent.id,
+      data: { reason: "AGENT_SPEND_QUEUED" },
+    });
 
-    return { blocked: false, intent: jsonSafe(intent) };
+    return { blocked: false, duplicate: false, queued: true, intent: jsonSafe(intent) };
+  }
+
+  /**
+   * Invoice lifecycle transitions (DELIVERED, DISPUTED, REFUNDED, DIRECT_WALLET fund)
+   */
+  static async deliverInvoice(invoiceId: string, callerUserId: string, role: string) {
+    const invoice = await prisma.invoice.findUnique({ where: { id: invoiceId } });
+    if (!invoice) throw Object.assign(new Error("Invoice not found"), { statusCode: 404 });
+    if (invoice.payeeUserId !== callerUserId && role !== "OPS_ADMIN") {
+      throw Object.assign(new Error("Only the invoice payee or ops admin can mark delivered"), {
+        statusCode: 403,
+      });
+    }
+    if (invoice.status !== "FUNDED") {
+      throw Object.assign(new Error(`Cannot mark delivered in status ${invoice.status}`), {
+        statusCode: 409,
+      });
+    }
+
+    const updated = await prisma.invoice.update({
+      where: { id: invoice.id },
+      data: { status: "DELIVERED" },
+    });
+    await EventHub.publish({
+      type: "invoice.updated",
+      publicSlug: updated.slug,
+      userId: updated.payeeUserId,
+      data: {
+        invoiceId: updated.id,
+        slug: updated.slug,
+        status: updated.status,
+      },
+    });
+    return jsonSafe(updated);
+  }
+
+  static async disputeInvoice(
+    invoiceId: string,
+    caller: { userId: string; role: string; isSandbox: boolean; sandboxWorkspaceId?: string },
+    reason: string
+  ) {
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      include: { payeeUser: { select: { id: true, smartWalletAddress: true, sandboxWorkspaceId: true } } },
+    });
+    if (!invoice) throw Object.assign(new Error("Invoice not found"), { statusCode: 404 });
+
+    const isPayee = invoice.payeeUserId === caller.userId;
+    const isOps = caller.role === "OPS_ADMIN";
+    const isSandboxPayer =
+      caller.isSandbox &&
+      Boolean(caller.sandboxWorkspaceId) &&
+      invoice.payeeUser.sandboxWorkspaceId === caller.sandboxWorkspaceId;
+    let isPayerWallet = false;
+    if (!isPayee && !isOps && !isSandboxPayer && invoice.payerAddress) {
+      const callerUser = await prisma.user.findUnique({
+        where: { id: caller.userId },
+        select: { smartWalletAddress: true },
+      });
+      isPayerWallet =
+        Boolean(callerUser) &&
+        callerUser!.smartWalletAddress.toLowerCase() === invoice.payerAddress.toLowerCase();
+    }
+    if (!isPayee && !isOps && !isSandboxPayer && !isPayerWallet) {
+      throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
+    }
+    if (invoice.status !== "FUNDED" && invoice.status !== "DELIVERED") {
+      throw Object.assign(new Error(`Cannot dispute invoice in status ${invoice.status}`), {
+        statusCode: 409,
+      });
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const inv = await tx.invoice.update({
+        where: { id: invoice.id },
+        data: { status: "DISPUTED", disputeReason: reason },
+      });
+      await tx.opsException.create({
+        data: {
+          category: "INVOICE_DISPUTED",
+          severity: "MEDIUM",
+          summary: `Invoice ${inv.slug} disputed: ${reason.slice(0, 140)}`,
+          details: jsonSafe({
+            invoiceId: inv.id,
+            slug: inv.slug,
+            amountUsdc: inv.amountUsdc,
+            raisedBy: caller.userId,
+            reason,
+          }) as any,
+        },
+      });
+      return inv;
+    });
+
+    await EventHub.publish({
+      type: "invoice.updated",
+      publicSlug: updated.slug,
+      userId: updated.payeeUserId,
+      data: {
+        invoiceId: updated.id,
+        slug: updated.slug,
+        status: updated.status,
+        disputeReason: updated.disputeReason,
+      },
+    });
+    await EventHub.publish({
+      type: "ops.exception",
+      data: { category: "INVOICE_DISPUTED", invoiceSlug: updated.slug },
+    });
+    return jsonSafe(updated);
+  }
+
+  static async refundInvoice(
+    invoiceId: string,
+    caller: { userId: string; role: string; isSandbox: boolean; sandboxWorkspaceId?: string },
+    ipAddress?: string
+  ) {
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      include: { payeeUser: { select: { id: true, smartWalletAddress: true, sandboxWorkspaceId: true } } },
+    });
+    if (!invoice) throw Object.assign(new Error("Invoice not found"), { statusCode: 404 });
+
+    const isOps = caller.role === "OPS_ADMIN";
+    const isSandboxOwner =
+      caller.isSandbox &&
+      Boolean(caller.sandboxWorkspaceId) &&
+      invoice.payeeUser.sandboxWorkspaceId === caller.sandboxWorkspaceId;
+    if (!isOps && !isSandboxOwner) {
+      throw Object.assign(
+        new Error("Only OPS_ADMIN or sandbox demo workspace owner can refund an invoice"),
+        { statusCode: 403 }
+      );
+    }
+    if (
+      invoice.status !== "FUNDED" &&
+      invoice.status !== "DELIVERED" &&
+      invoice.status !== "DISPUTED"
+    ) {
+      throw Object.assign(new Error(`Cannot refund invoice in status ${invoice.status}`), {
+        statusCode: 409,
+      });
+    }
+
+    const env = getEnv();
+    const refundRecipient =
+      invoice.payerAddress || env.SETTLEMENT_VAULT_ADDRESS || invoice.payeeUser.smartWalletAddress;
+    const proof = await executeEscrowRefund(invoice.chainInvoiceId, refundRecipient);
+
+    const creditAccount =
+      invoice.fundingRail === "DIRECT_WALLET"
+        ? SYSTEM_ACCOUNTS.EXTERNAL_WALLET_USDC
+        : SYSTEM_ACCOUNTS.FX_COUNTER_USDC;
+
+    const updated = await prisma.$transaction(async (tx) => {
+      await LedgerService.postJournal(tx, {
+        idempotencyKey: `invoice_refund_${invoice.id}`,
+        entryType: "INVOICE_ESCROW_REFUNDED",
+        description: `Refunded invoice "${invoice.title}" back to ${invoice.fundingRail === "DIRECT_WALLET" ? "payer wallet" : "fiat clearing rail"}`,
+        txHash: proof.txHash,
+        lines: [
+          {
+            accountCode: SYSTEM_ACCOUNTS.ESCROW_POOL_USDC,
+            accountType: "CLEARING",
+            currency: "USDC",
+            allowNegative: true,
+            direction: "DEBIT",
+            amount: invoice.amountUsdc,
+          },
+          {
+            accountCode: creditAccount,
+            accountType: "CLEARING",
+            currency: "USDC",
+            allowNegative: true,
+            direction: "CREDIT",
+            amount: invoice.amountUsdc,
+          },
+        ],
+      });
+
+      const inv = await tx.invoice.update({
+        where: { id: invoice.id },
+        data: { status: "REFUNDED" },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: caller.userId,
+          action: "INVOICE_REFUNDED",
+          targetType: "INVOICE",
+          targetId: inv.id,
+          details: jsonSafe({
+            slug: inv.slug,
+            previousStatus: invoice.status,
+            amountUsdc: inv.amountUsdc,
+            fundingRail: inv.fundingRail,
+            refundTxHash: proof.txHash,
+          }) as any,
+          ipAddress,
+        },
+      });
+      return inv;
+    });
+
+    await EventHub.publish({
+      type: "invoice.updated",
+      publicSlug: updated.slug,
+      userId: updated.payeeUserId,
+      data: {
+        invoiceId: updated.id,
+        slug: updated.slug,
+        status: "REFUNDED",
+        refundTxHash: proof.txHash,
+      },
+    });
+    await EventHub.publish({
+      type: "ledger.updated",
+      userId: updated.payeeUserId,
+      data: { reason: "INVOICE_REFUNDED", invoiceId: updated.id },
+    });
+
+    return jsonSafe({ ok: true, txHash: proof.txHash, invoice: updated });
+  }
+
+  static async recordWalletInvoiceFund(params: {
+    slug: string;
+    txHash: string;
+    payerAddress?: string;
+  }) {
+    const invoice = await prisma.invoice.findUnique({ where: { slug: params.slug } });
+    if (!invoice) throw Object.assign(new Error("Invoice not found"), { statusCode: 404 });
+
+    if (
+      invoice.status === "FUNDED" &&
+      invoice.fundedTxHash?.toLowerCase() === params.txHash.toLowerCase()
+    ) {
+      return jsonSafe({ ok: true, duplicate: true, verifiedOnChain: false, invoice });
+    }
+    if (invoice.status !== "OPEN") {
+      throw Object.assign(new Error(`Invoice is already ${invoice.status}`), { statusCode: 409 });
+    }
+
+    const env = getEnv();
+    let verifiedPayer = params.payerAddress;
+    let verifiedOnChain = false;
+
+    if (hasOnChainConfig() && env.INVOICE_ESCROW_ADDRESS) {
+      const provider = getSepoliaProvider();
+      const receipt = await provider.getTransactionReceipt(params.txHash);
+      if (!receipt) {
+        throw Object.assign(new Error("Transaction receipt not found on Sepolia yet"), {
+          statusCode: 400,
+        });
+      }
+      if (receipt.status !== 1) {
+        throw Object.assign(new Error("Transaction reverted on-chain"), { statusCode: 400 });
+      }
+      const escrowIface = new ethers.Interface(INVOICE_ESCROW_ABI);
+      const escrowAddr = env.INVOICE_ESCROW_ADDRESS.toLowerCase();
+      let matched = false;
+      for (const log of receipt.logs) {
+        if (log.address.toLowerCase() !== escrowAddr) continue;
+        let parsed: ethers.LogDescription | null = null;
+        try {
+          parsed = escrowIface.parseLog({ topics: [...log.topics], data: log.data });
+        } catch {
+          continue;
+        }
+        if (
+          parsed?.name === "InvoiceFunded" &&
+          String(parsed.args.invoiceId).toLowerCase() === invoice.chainInvoiceId.toLowerCase() &&
+          BigInt(parsed.args.amount) >= invoice.amountUsdc
+        ) {
+          matched = true;
+          verifiedPayer = String(parsed.args.payer);
+          verifiedOnChain = true;
+          break;
+        }
+      }
+      if (!matched) {
+        throw Object.assign(
+          new Error("Transaction receipt does not contain a matching InvoiceFunded event"),
+          { statusCode: 400 }
+        );
+      }
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      await LedgerService.postJournal(tx, {
+        idempotencyKey: `invoice_wallet_fund_${invoice.id}`,
+        entryType: "INVOICE_ESCROW_FUNDED",
+        description: `Direct wallet funded invoice "${invoice.title}"`,
+        txHash: params.txHash,
+        lines: [
+          {
+            accountCode: SYSTEM_ACCOUNTS.EXTERNAL_WALLET_USDC,
+            accountType: "CLEARING",
+            currency: "USDC",
+            allowNegative: true,
+            direction: "DEBIT",
+            amount: invoice.amountUsdc,
+          },
+          {
+            accountCode: SYSTEM_ACCOUNTS.ESCROW_POOL_USDC,
+            accountType: "CLEARING",
+            currency: "USDC",
+            allowNegative: true,
+            direction: "CREDIT",
+            amount: invoice.amountUsdc,
+          },
+        ],
+      });
+
+      return tx.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          status: "FUNDED",
+          fundingRail: "DIRECT_WALLET",
+          fundedTxHash: params.txHash,
+          payerAddress: verifiedPayer ?? null,
+        },
+      });
+    });
+
+    await EventHub.publish({
+      type: "invoice.updated",
+      publicSlug: updated.slug,
+      userId: updated.payeeUserId,
+      data: {
+        invoiceId: updated.id,
+        slug: updated.slug,
+        status: "FUNDED",
+        fundingRail: "DIRECT_WALLET",
+        fundedTxHash: params.txHash,
+        payerAddress: updated.payerAddress,
+      },
+    });
+    return jsonSafe({ ok: true, duplicate: false, verifiedOnChain, invoice: updated });
   }
 
   /**
@@ -1040,4 +1424,115 @@ export class IntentService {
       },
     });
   }
+
+  /**
+   * Structured printable receipt JSON with balanced journal totals, UTR, txHash,
+   * Etherscan URL, and paymaster-sponsored gas breakdown.
+   */
+  static async getReceipt(intentId: string, requesterUserId: string, role: string) {
+    const intent = await prisma.paymentIntent.findUnique({
+      where: { id: intentId },
+      include: {
+        user: { select: { id: true, fullName: true, handle: true, smartWalletAddress: true } },
+      },
+    });
+    if (!intent) throw Object.assign(new Error("Intent not found"), { statusCode: 404 });
+    if (
+      intent.userId !== requesterUserId &&
+      intent.recipientUserId !== requesterUserId &&
+      role !== "OPS_ADMIN"
+    ) {
+      throw Object.assign(new Error("Forbidden"), { statusCode: 403 });
+    }
+
+    const journals = await LedgerService.getJournalsForIntent(prisma, intent.id);
+    const ledgerTotals = computeReceiptLedgerTotals(journals);
+    const env = getEnv();
+
+    return jsonSafe({
+      receiptId: `RCPT-${intent.id.toUpperCase()}`,
+      intentId: intent.id,
+      kind: intent.kind,
+      status: intent.status,
+      createdAt: intent.createdAt,
+      updatedAt: intent.updatedAt,
+      party: {
+        fullName: intent.user.fullName,
+        handle: intent.user.handle,
+        smartWalletAddress: intent.user.smartWalletAddress,
+        recipientHandle: intent.recipientHandle,
+        destinationVpa: intent.destinationVpa,
+      },
+      amounts: {
+        fiatCurrency: intent.fiatCurrency,
+        fiatAmountPaisa: intent.fiatAmountPaisa,
+        fiatFormatted: intent.fiatAmountPaisa ? formatAtomic(intent.fiatAmountPaisa, 2, 2) : null,
+        cryptoCurrency: "USDC",
+        cryptoAmountUsdc: intent.cryptoAmountUsdc,
+        cryptoFormatted: intent.cryptoAmountUsdc ? formatAtomic(intent.cryptoAmountUsdc, 6, 2) : null,
+        feeUsdc: intent.feeUsdc,
+        feeFormatted: formatAtomic(intent.feeUsdc, 6, 2),
+        fxRateInrPerUsdc: intent.fxRateInrPerUsdc,
+      },
+      rail: {
+        providerName: intent.providerName,
+        providerRef: intent.providerRef,
+        utrRef: intent.utrRef,
+      },
+      onChain: {
+        chainId: env.CHAIN_ID,
+        entryPointAddress: env.ENTRY_POINT_ADDRESS,
+        userOpHash: intent.userOpHash,
+        txHash: intent.txHash,
+        blockNumber: intent.blockNumber,
+        etherscanUrl: intent.txHash
+          ? `https://sepolia.etherscan.io/tx/${intent.txHash}`
+          : null,
+        indexerLatencyMs: intent.indexerLatencyMs,
+      },
+      gasBreakdown: {
+        userPaidWei: "0",
+        userPaidInr: "0.00",
+        paymasterSponsoredWei: intent.gasPaidWei ?? 0n,
+        paymasterSponsoredInrPaisa: intent.gasPaidInrPaisa ?? 0n,
+        paymasterSponsoredInr: intent.gasPaidInrPaisa
+          ? formatAtomic(intent.gasPaidInrPaisa, 2, 2)
+          : "0.00",
+        inrPerEthRate: env.DEFAULT_INR_PER_ETH,
+      },
+      ledgerTotals,
+      journals,
+    });
+  }
+}
+
+export function computeReceiptLedgerTotals(
+  journals: Array<{ lines: Array<{ currency: string; direction: string; amount: bigint }> }>
+) {
+  let totalDebitUsdc = 0n;
+  let totalCreditUsdc = 0n;
+  let totalDebitInrPaisa = 0n;
+  let totalCreditInrPaisa = 0n;
+
+  for (const entry of journals) {
+    for (const line of entry.lines) {
+      if (line.currency === "USDC") {
+        if (line.direction === "DEBIT") totalDebitUsdc += line.amount;
+        else totalCreditUsdc += line.amount;
+      } else if (line.currency === "INR") {
+        if (line.direction === "DEBIT") totalDebitInrPaisa += line.amount;
+        else totalCreditInrPaisa += line.amount;
+      }
+    }
+  }
+
+  return {
+    entryCount: journals.length,
+    totalDebitUsdc,
+    totalCreditUsdc,
+    totalDebitInrPaisa,
+    totalCreditInrPaisa,
+    balanced:
+      totalDebitUsdc === totalCreditUsdc && totalDebitInrPaisa === totalCreditInrPaisa,
+  };
 }

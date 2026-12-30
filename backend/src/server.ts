@@ -6,7 +6,7 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import crypto from "crypto";
 import { ethers } from "ethers";
-import { getCorsOrigins, getEnv } from "./config/env";
+import { getCorsOrigins, getEnv, getRefreshCookieOptions } from "./config/env";
 import { prisma } from "./db/prisma";
 import { logger } from "./utils/logger";
 import { AuthService, sanitizeUser } from "./modules/auth/AuthService";
@@ -22,7 +22,7 @@ import { getActiveRailProvider } from "./modules/rails/RazorpayXProvider";
 import { OpsService } from "./modules/ops/OpsService";
 import { EventHub } from "./modules/sse/EventHub";
 import { OutboxWorker } from "./modules/worker/OutboxWorker";
-import { SolvencyReconciler } from "./modules/indexer/ChainIndexer";
+import { ChainEventIndexer, SolvencyReconciler } from "./modules/indexer/ChainIndexer";
 import {
   computeFeeBps,
   formatAtomic,
@@ -217,6 +217,103 @@ app.post("/api/public/invoices/:slug/pay-upi", requireIdempotencyKey, async (req
   }
 });
 
+app.post("/api/public/invoices/:slug/simulate-pay", authLimiter, async (req, res, next) => {
+  try {
+    if (!getEnv().SANDBOX_DEMO_ENABLED) {
+      res.status(403).json({ error: "Sandbox demo mode is disabled" });
+      return;
+    }
+    const body = z
+      .object({
+        intentId: z.string().min(1),
+        chaosMode: z.string().optional(),
+      })
+      .parse(req.body);
+
+    const invoice = await prisma.invoice.findUnique({ where: { slug: req.params.slug } });
+    if (!invoice) {
+      res.status(404).json({ error: "Invoice not found" });
+      return;
+    }
+    if (invoice.status !== "OPEN") {
+      res.status(409).json({ error: `Invoice is already ${invoice.status}` });
+      return;
+    }
+
+    const intent = await prisma.paymentIntent.findUnique({ where: { id: body.intentId } });
+    if (!intent || intent.invoiceId !== invoice.id) {
+      res.status(404).json({ error: "Payment intent not found for this invoice" });
+      return;
+    }
+    if (intent.providerName !== "sandbox") {
+      res.status(400).json({ error: "Sandbox simulation is only available on sandbox payment rail" });
+      return;
+    }
+
+    const out = await IntentService.triggerSandboxCollectSimulation(
+      intent.id,
+      intent.userId,
+      body.chaosMode
+    );
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/public/invoices/:slug/record-wallet-fund", async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        txHash: z.string().regex(/^0x[a-fA-F0-9]{64}$/, "Invalid transaction hash format"),
+        payerAddress: z
+          .string()
+          .regex(/^0x[a-fA-F0-9]{40}$/, "Invalid wallet address format")
+          .optional(),
+      })
+      .parse(req.body);
+    const out = await IntentService.recordWalletInvoiceFund({
+      slug: req.params.slug,
+      txHash: body.txHash,
+      payerAddress: body.payerAddress,
+    });
+    res.json(out);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get("/api/public/invoices/:slug/events", async (req, res, next) => {
+  try {
+    const invoice = await prisma.invoice.findUnique({
+      where: { slug: req.params.slug },
+      select: { slug: true, status: true },
+    });
+    if (!invoice) {
+      res.status(404).json({ error: "Invoice not found" });
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({ ok: true, slug: invoice.slug, status: invoice.status })}\n\n`
+    );
+
+    const unregister = EventHub.register({
+      id: crypto.randomUUID(),
+      res,
+      publicSlug: invoice.slug,
+    });
+    req.on("close", unregister);
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get("/api/public/credentials/:tokenId", async (req, res, next) => {
   try {
     const tokenId = Number(req.params.tokenId);
@@ -248,22 +345,38 @@ app.get("/api/public/credentials/:tokenId", async (req, res, next) => {
 // -----------------------------------------------------------------------------
 // 3. AUTHENTICATION ROUTES (Zero Dev Bypasses!)
 // -----------------------------------------------------------------------------
-const COOKIE_OPTS = {
-  httpOnly: true,
-  sameSite: "lax" as const,
-  secure: env.NODE_ENV === "production",
-  path: "/api/auth",
-  maxAge: 7 * 24 * 60 * 60 * 1000,
-};
-
 app.post("/api/auth/sandbox", authLimiter, async (req, res, next) => {
   try {
     const session = await AuthService.launchFounderSandbox({
       userAgent: req.headers["user-agent"],
       ipAddress: req.ip,
     });
-    res.cookie("iw3_rt", session.tokens.refreshToken, COOKIE_OPTS);
+    res.cookie("iw3_rt", session.tokens.refreshToken, getRefreshCookieOptions());
     res.status(201).json({
+      accessToken: session.tokens.accessToken,
+      user: session.user,
+      workspaceId: session.workspaceId,
+      personas: session.personas,
+      sampleInvoiceSlug: session.sampleInvoiceSlug,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/auth/sandbox/reset", requireAuth, async (req, res, next) => {
+  try {
+    if (!req.auth!.isSandbox || !req.auth!.sandboxWorkspaceId) {
+      res.status(403).json({ error: "Only available in sandbox workspace" });
+      return;
+    }
+    const session = await AuthService.resetSandboxWorkspace(
+      req.auth!.sandboxWorkspaceId,
+      req.auth!.userId,
+      { userAgent: req.headers["user-agent"], ipAddress: req.ip }
+    );
+    res.cookie("iw3_rt", session.tokens.refreshToken, getRefreshCookieOptions());
+    res.json({
       accessToken: session.tokens.accessToken,
       user: session.user,
       workspaceId: session.workspaceId,
@@ -306,7 +419,7 @@ app.post("/api/auth/signup/verify", authLimiter, async (req, res, next) => {
       userAgent: req.headers["user-agent"],
       ipAddress: req.ip,
     });
-    res.cookie("iw3_rt", result.tokens.refreshToken, COOKIE_OPTS);
+    res.cookie("iw3_rt", result.tokens.refreshToken, getRefreshCookieOptions());
     res.json({ accessToken: result.tokens.accessToken, user: result.user });
   } catch (err) {
     next(err);
@@ -338,7 +451,7 @@ app.post("/api/auth/login", authLimiter, async (req, res, next) => {
       userAgent: req.headers["user-agent"],
       ipAddress: req.ip,
     });
-    res.cookie("iw3_rt", result.tokens.refreshToken, COOKIE_OPTS);
+    res.cookie("iw3_rt", result.tokens.refreshToken, getRefreshCookieOptions());
     res.json({ accessToken: result.tokens.accessToken, user: result.user });
   } catch (err) {
     next(err);
@@ -356,7 +469,7 @@ app.post("/api/auth/refresh", async (req, res, next) => {
       userAgent: req.headers["user-agent"],
       ipAddress: req.ip,
     });
-    res.cookie("iw3_rt", result.tokens.refreshToken, COOKIE_OPTS);
+    res.cookie("iw3_rt", result.tokens.refreshToken, getRefreshCookieOptions());
     res.json({ accessToken: result.tokens.accessToken, user: result.user });
   } catch {
     res.status(401).json({ error: "Refresh session invalid or expired" });
@@ -365,7 +478,8 @@ app.post("/api/auth/refresh", async (req, res, next) => {
 
 app.post("/api/auth/logout", async (req, res) => {
   await AuthService.revokeRefreshToken(req.cookies?.iw3_rt);
-  res.clearCookie("iw3_rt", { path: "/api/auth" });
+  const { httpOnly, sameSite, secure, path } = getRefreshCookieOptions();
+  res.clearCookie("iw3_rt", { httpOnly, sameSite, secure, path });
   res.json({ ok: true });
 });
 
@@ -381,7 +495,7 @@ app.post("/api/auth/sandbox/switch", requireAuth, async (req, res, next) => {
       body.targetUserId,
       { userAgent: req.headers["user-agent"], ipAddress: req.ip }
     );
-    res.cookie("iw3_rt", result.tokens.refreshToken, COOKIE_OPTS);
+    res.cookie("iw3_rt", result.tokens.refreshToken, getRefreshCookieOptions());
     res.json({ accessToken: result.tokens.accessToken, user: result.user });
   } catch (err) {
     next(err);
@@ -395,6 +509,7 @@ app.get("/api/events", requireAuth, (req, res) => {
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
   res.flushHeaders?.();
   res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
 
@@ -580,6 +695,19 @@ app.get("/api/intents/:id/xray", requireAuth, async (req, res, next) => {
   }
 });
 
+app.get("/api/intents/:id/receipt", requireAuth, async (req, res, next) => {
+  try {
+    const receipt = await IntentService.getReceipt(
+      req.params.id,
+      req.auth!.userId,
+      req.auth!.role
+    );
+    res.json(receipt);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Invoices & Escrow
 app.post("/api/invoices", requireAuth, async (req, res, next) => {
   try {
@@ -682,7 +810,56 @@ app.post("/api/invoices/:id/release", requireAuth, async (req, res, next) => {
       });
     });
 
+    await EventHub.publish({
+      type: "invoice.updated",
+      publicSlug: invoice.slug,
+      userId: invoice.payeeUserId,
+      data: {
+        invoiceId: invoice.id,
+        slug: invoice.slug,
+        status: "RELEASED",
+        releasedTxHash: proof.txHash,
+      },
+    });
     res.json(jsonSafe({ ok: true, txHash: proof.txHash, netUsdc }));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/invoices/:id/deliver", requireAuth, async (req, res, next) => {
+  try {
+    const invoice = await IntentService.deliverInvoice(
+      req.params.id,
+      req.auth!.userId,
+      req.auth!.role
+    );
+    res.json({ ok: true, invoice });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/invoices/:id/dispute", requireAuth, async (req, res, next) => {
+  try {
+    const body = z
+      .object({ reason: z.string().min(3).max(500) })
+      .parse(req.body);
+    const invoice = await IntentService.disputeInvoice(
+      req.params.id,
+      req.auth!,
+      body.reason.trim()
+    );
+    res.json({ ok: true, invoice });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/invoices/:id/refund", requireAuth, async (req, res, next) => {
+  try {
+    const out = await IntentService.refundInvoice(req.params.id, req.auth!, req.ip);
+    res.json(out);
   } catch (err) {
     next(err);
   }
@@ -754,7 +931,7 @@ app.post("/api/agents/:id/spend", requireAuth, requireIdempotencyKey, async (req
       vendor: body.vendor,
       idempotencyKey: req.idempotencyKey!,
     });
-    res.status(out.blocked ? 422 : 200).json(out);
+    res.status(out.blocked ? 422 : out.duplicate ? 200 : 202).json(out);
   } catch (err) {
     next(err);
   }
@@ -819,6 +996,22 @@ app.get("/api/ops/overview", requireAuth, requireOpsOrSandboxRead, async (_req, 
   }
 });
 
+app.get("/api/ops/webhooks", requireAuth, requireOpsOrSandboxRead, async (req, res, next) => {
+  try {
+    const query = z
+      .object({
+        page: z.coerce.number().int().min(1).default(1),
+        limit: z.coerce.number().int().min(1).max(100).default(20),
+        status: z.string().min(1).max(40).optional(),
+        provider: z.string().min(1).max(40).optional(),
+      })
+      .parse(req.query);
+    res.json(await OpsService.getWebhooks(query));
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.patch("/api/ops/circuit-breakers", requireAuth, requireOpsOrSandboxRead, async (req, res, next) => {
   try {
     const body = z
@@ -860,17 +1053,21 @@ async function boot() {
 
   let worker: OutboxWorker | undefined;
   let reconciler: SolvencyReconciler | undefined;
+  let chainIndexer: ChainEventIndexer | undefined;
   if (env.RUN_EMBEDDED_WORKER) {
     worker = new OutboxWorker();
     worker.start(750);
     reconciler = new SolvencyReconciler();
     reconciler.start(60_000);
+    chainIndexer = new ChainEventIndexer();
+    chainIndexer.start(30_000);
   }
 
   const shutdown = async () => {
     logger.info("Shutting down API gracefully...");
     worker?.stop();
     reconciler?.stop();
+    chainIndexer?.stop();
     await EventHub.close();
     server.close(() => process.exit(0));
   };

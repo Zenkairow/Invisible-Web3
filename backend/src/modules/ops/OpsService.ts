@@ -1,3 +1,4 @@
+import { ethers } from "ethers";
 import { prisma } from "../../db/prisma";
 import { readOnChainSolvencyMetrics } from "../aa/BundlerClient";
 import { LedgerService } from "../ledger/LedgerService";
@@ -8,36 +9,56 @@ import {
 } from "../intents/IntentService";
 import { jsonSafe } from "../../utils/money";
 
+export const PAYMASTER_LOW_ETH_THRESHOLD_WEI = ethers.parseEther("0.05");
+
 export class OpsService {
   static async getOverview() {
-    const [chain, liabilityUsdc, exceptions, breakers, auditLogs, intentsCount, sponsoredAgg] =
-      await Promise.all([
-        readOnChainSolvencyMetrics(),
-        LedgerService.getTotalUserLiabilityUsdc(prisma),
-        prisma.opsException.findMany({
-          orderBy: { createdAt: "desc" },
-          take: 50,
-          include: {
-            intent: { select: { id: true, kind: true, status: true, cryptoAmountUsdc: true, utrRef: true } },
-          },
-        }),
-        getCircuitBreakers(),
-        prisma.auditLog.findMany({
-          orderBy: { createdAt: "desc" },
-          take: 40,
-          include: { actor: { select: { email: true, fullName: true, role: true } } },
-        }),
-        prisma.paymentIntent.count(),
-        prisma.paymentIntent.aggregate({
-          _sum: { gasPaidWei: true, gasPaidInrPaisa: true },
-          _count: { id: true },
-          where: { userOpHash: { not: null } },
-        }),
-      ]);
+    const [
+      chain,
+      liabilityUsdc,
+      exceptions,
+      breakers,
+      auditLogs,
+      webhookReceipts,
+      solvencyHistory,
+      intentsCount,
+      sponsoredAgg,
+    ] = await Promise.all([
+      readOnChainSolvencyMetrics(),
+      LedgerService.getTotalUserLiabilityUsdc(prisma),
+      prisma.opsException.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 50,
+        include: {
+          intent: { select: { id: true, kind: true, status: true, cryptoAmountUsdc: true, utrRef: true } },
+        },
+      }),
+      getCircuitBreakers(),
+      prisma.auditLog.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 40,
+        include: { actor: { select: { email: true, fullName: true, role: true } } },
+      }),
+      prisma.webhookReceipt.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 30,
+      }),
+      prisma.solvencySnapshot.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 20,
+      }),
+      prisma.paymentIntent.count(),
+      prisma.paymentIntent.aggregate({
+        _sum: { gasPaidWei: true, gasPaidInrPaisa: true },
+        _count: { id: true },
+        where: { userOpHash: { not: null } },
+      }),
+    ]);
 
     const totalAssets = chain.vaultBalanceUsdc + chain.escrowBalanceUsdc;
     const reserveRatioBps =
       liabilityUsdc === 0n ? 10_000 : Number((totalAssets * 10_000n) / liabilityUsdc);
+    const paymasterLowEthAlert = chain.paymasterEthWei < PAYMASTER_LOW_ETH_THRESHOLD_WEI;
 
     return jsonSafe({
       solvency: {
@@ -52,6 +73,7 @@ export class OpsService {
       },
       paymaster: {
         depositEthWei: chain.paymasterEthWei,
+        lowEthAlert: paymasterLowEthAlert,
         totalSponsoredOps: Math.max(Number(chain.totalSponsoredOps), sponsoredAgg._count.id),
         totalGasSponsoredWei: sponsoredAgg._sum.gasPaidWei ?? 0n,
         totalGasSponsoredInrPaisa: sponsoredAgg._sum.gasPaidInrPaisa ?? 0n,
@@ -60,13 +82,49 @@ export class OpsService {
             ? Number(sponsoredAgg._sum.gasPaidInrPaisa ?? 0n) / sponsoredAgg._count.id
             : 0,
       },
+      paymasterLowEthAlert,
       metrics: {
         totalIntents: intentsCount,
         openExceptions: exceptions.filter((e) => e.status === "OPEN").length,
       },
       circuitBreakers: breakers,
       exceptions,
+      webhookReceipts,
+      solvencyHistory,
       auditLogs,
+    });
+  }
+
+  static async getWebhooks(params: {
+    page: number;
+    limit: number;
+    status?: string;
+    provider?: string;
+  }) {
+    const page = Math.max(1, params.page);
+    const limit = Math.min(100, Math.max(1, params.limit));
+    const where: Record<string, string> = {};
+    if (params.status) where.status = params.status;
+    if (params.provider) where.provider = params.provider;
+
+    const [items, total] = await Promise.all([
+      prisma.webhookReceipt.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.webhookReceipt.count({ where }),
+    ]);
+
+    return jsonSafe({
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
     });
   }
 

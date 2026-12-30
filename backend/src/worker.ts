@@ -1,5 +1,5 @@
 import { OutboxWorker } from "./modules/worker/OutboxWorker";
-import { SolvencyReconciler } from "./modules/indexer/ChainIndexer";
+import { ChainEventIndexer, SolvencyReconciler } from "./modules/indexer/ChainIndexer";
 import { EventHub } from "./modules/sse/EventHub";
 import { logger } from "./utils/logger";
 
@@ -9,13 +9,16 @@ async function main() {
 
   const worker = new OutboxWorker();
   const reconciler = new SolvencyReconciler();
+  const chainIndexer = new ChainEventIndexer();
   worker.start(700);
   reconciler.start(60_000);
+  chainIndexer.start(30_000);
 
   const shutdown = async () => {
     logger.info("Stopping settlement worker...");
     worker.stop();
     reconciler.stop();
+    chainIndexer.stop();
     await EventHub.close();
     process.exit(0);
   };
